@@ -1547,7 +1547,7 @@
   };
   const consoleSignature = s => JSON.stringify([statusOf(s), byId(s, 'needsReason', 'needs_reason'), byId(s, 'needsText', 'needs_text'), byId(s, 'turnSeq', 'turn_seq'), byId(s, 'lastPrompt', 'last_prompt'),
     responsesOf(s).map(r => [byId(r, 'id'), byId(r, 'ts'), byId(r, 'turnSeq', 'turn_seq'), byId(r, 'decisionState', 'decision_state')])]);
-  const statusLabel = s => ({ needs_input: 'Needs you', your_turn: 'Your turn', working: 'Working', ended: 'Ended' })[statusOf(s)] || 'Unknown';
+  const statusLabel = s => s.stale ? 'Stale' : ({ needs_input: 'Needs you', your_turn: 'Your turn', working: 'Working', ended: 'Ended' })[statusOf(s)] || 'Unknown';
   function setSessionUrl(key, push = false, responseId = null) {
     if (state.view !== 'console' && !push) return;
     const url = new URL(location.href), hash = new URLSearchParams(url.hash.slice(1));
@@ -3330,7 +3330,7 @@
     const key = typeof session?.key === 'string' ? session.key : '';
     const name = typeof session?.displayName === 'string' && session.displayName.trim() ? session.displayName.trim() : 'Session';
     const harness = session?.harness === 'omp' ? 'OMP' : session?.harness === 'codex' ? 'Codex' : session?.harness === 'agy' ? 'Antigravity' : session?.harness === 'claude' ? 'Claude' : 'Harness unknown';
-    const status = typeof session?.status === 'string' && session.status.trim() ? session.status.trim() : 'unknown';
+    const status = session?.stale ? 'stale' : typeof session?.status === 'string' && session.status.trim() ? session.status.trim() : 'unknown';
     const mode = session?.interactive === true ? 'Interactive' : session?.interactive === false ? 'Headless' : 'Mode unknown';
     const activity = sourceTimestamp(session?.lastActivity) ? sourceRelativeTime(session.lastActivity, snapshot) : 'time unknown';
     const button = el('button', 'source-session');

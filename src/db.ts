@@ -27,6 +27,7 @@ const bool = (v: unknown) => !!n(v);
 export interface SessionDTO {
   key: string; host: string; harness: Harness; sessionId: string; cwd?: string; title?: string;
   displayName: string; project: string; status: Status; needsReason?: string; needsText?: string;
+  stale?: boolean;
   pendingQuestionId?: string;
   pendingQuestion?: PendingQuestion;
   lastPrompt?: string; lastError?: string; lastNotification?: string; backgroundPending: boolean;
@@ -63,6 +64,7 @@ export interface SearchOptions {
 export interface SourceReportRecord { host: string; lastReportAt: number | null; lastHeartbeatAt: number | null }
 export interface SourceSessionMetadata {
   host: string; key: string; displayName: string; harness: Harness; status: Status;
+  stale?: boolean;
   lastActivity: number; interactive: boolean; accountAlias: string | null;
 }
 export type CardState = "pending" | "active" | "sent" | "stale" | "expired" | "failed";
@@ -198,6 +200,7 @@ export class DashDB {
         background_pending INTEGER NOT NULL DEFAULT 0, interactive INTEGER NOT NULL DEFAULT 0,
         alive INTEGER NOT NULL DEFAULT 0, pid INTEGER, transcript_path TEXT,
         session_kind TEXT, last_hook_event_ts INTEGER, last_liveness_status TEXT, dead_since INTEGER,
+        omp_seen_at INTEGER, omp_stale_status TEXT,
         codex_source TEXT, codex_app_server_owned INTEGER, codex_version TEXT, codex_turn_start INTEGER,
         codex_turn_steer INTEGER, codex_turn_interrupt INTEGER, codex_active_turn_id TEXT,
         created_at INTEGER NOT NULL, last_activity INTEGER NOT NULL
@@ -365,9 +368,12 @@ export class DashDB {
     const eventColumns = new Set((this.sqlite.query("PRAGMA table_info(events)").all() as { name: string }[]).map(c => c.name));
     this.sqlite.transaction(() => {
       for (const [name, type] of [["session_kind", "TEXT"], ["last_hook_event_ts", "INTEGER"], ["last_liveness_status", "TEXT"], ["dead_since", "INTEGER"], ["turn_seq", "INTEGER NOT NULL DEFAULT 0"], ["account_alias", "TEXT"], ["account_alias_override", "TEXT"], ["display_name_override", "TEXT"], ["pending_question_id", "TEXT"],
+        ["omp_seen_at", "INTEGER"], ["omp_stale_status", "TEXT"],
         ["codex_source", "TEXT"], ["codex_app_server_owned", "INTEGER"], ["codex_version", "TEXT"], ["codex_turn_start", "INTEGER"], ["codex_turn_steer", "INTEGER"], ["codex_turn_interrupt", "INTEGER"], ["codex_active_turn_id", "TEXT"]] as const) {
         if (!columns.has(name)) this.sqlite.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${type}`);
       }
+      this.sqlite.exec(`CREATE INDEX IF NOT EXISTS omp_session_expiry ON sessions(COALESCE(omp_seen_at,last_hook_event_ts,0))
+        WHERE harness='omp' AND interactive=1 AND status!='ended'`);
       if (!replyColumns.has("tg_chat_id")) this.sqlite.exec("ALTER TABLE replies ADD COLUMN tg_chat_id TEXT");
       for (const [name, type] of [["source", "TEXT NOT NULL DEFAULT 'telegram'"], ["actor", "TEXT"], ["answers_turn", "INTEGER"], ["cancel_reason", "TEXT"], ["committed_at", "INTEGER"], ["lease_commit", "INTEGER"], ["answers_question", "TEXT"],
         ["kind", "TEXT NOT NULL DEFAULT 'reply' CHECK (kind IN ('reply','message'))"], ["idea_id", "INTEGER"], ["codex_action", "TEXT"], ["codex_expected_turn_id", "TEXT"],
@@ -1110,9 +1116,10 @@ export class DashDB {
   }
   sourceSessions(): SourceSessionMetadata[] {
     const rows = this.sqlite.query(`SELECT host,key,harness,session_id,title,cwd,display_name,display_name_override,
-      account_alias,account_alias_override,status,last_activity,interactive FROM sessions ORDER BY host,key`).all() as Row[];
+      account_alias,account_alias_override,status,omp_stale_status,last_activity,interactive FROM sessions ORDER BY host,key`).all() as Row[];
     return rows.map(row => ({
       host: String(row.host), key: String(row.key), harness: row.harness as Harness, status: row.status as Status,
+      ...(row.omp_stale_status != null ? { stale: true } : {}),
       displayName: s(row.display_name_override) || s(row.display_name) || s(row.title) ||
         (s(row.cwd) ? basename(String(row.cwd)) : String(row.session_id)),
       lastActivity: n(row.last_activity), interactive: bool(row.interactive),
@@ -1327,7 +1334,7 @@ export class DashDB {
     this.sqlite.transaction(() => {
       const row = this.ensure(current);
       const previous: SessionState = {
-        status: row.status as Status, needsReason: s(row.needs_reason), needsText: s(row.needs_text),
+        status: (row.omp_stale_status ?? row.status) as Status, needsReason: s(row.needs_reason), needsText: s(row.needs_text),
         pendingQuestionId: s(row.pending_question_id),
         lastPrompt: s(row.last_prompt), lastError: s(row.last_error), lastNotification: s(row.last_notification),
         backgroundPending: bool(row.background_pending), lastActivity: n(row.last_activity),
@@ -1358,7 +1365,9 @@ export class DashDB {
         codex_turn_interrupt=CASE WHEN ?=1 THEN ? ELSE codex_turn_interrupt END,
         codex_active_turn_id=CASE WHEN ?=1 THEN ? ELSE codex_active_turn_id END,
         status=?, needs_reason=?, needs_text=?, pending_question_id=?, last_prompt=?, last_error=?, last_notification=?,
-        background_pending=?, last_activity=?, last_hook_event_ts=?, turn_seq=turn_seq+? WHERE key=?`).run(
+        background_pending=?, last_activity=?, last_hook_event_ts=?, turn_seq=turn_seq+?,
+        omp_seen_at=?, omp_stale_status=NULL, alive=COALESCE(?,alive),
+        dead_since=CASE WHEN harness='omp' THEN NULL ELSE dead_since END WHERE key=?`).run(
         value(current.cwd), value(current.title), current.interactive ? 1 : 0, value(current.transcriptPath), value(current.sessionKind), value(current.accountAlias),
         hasCodexControl ? 1 : 0, value(codexControl?.source),
         hasCodexControl ? 1 : 0, codexControl?.appServerOwned ? 1 : 0,
@@ -1369,7 +1378,9 @@ export class DashDB {
         hasCodexControl ? 1 : 0, value(codexControl?.activeTurnId),
         next.status, value(next.needsReason), value(next.needsText), value(next.pendingQuestionId), value(next.lastPrompt), value(next.lastError),
         value(next.lastNotification), next.backgroundPending ? 1 : 0, next.lastActivity, current.ts,
-        (current.kind === "response" || current.kind === "error") && current.responseSource !== "backfill" ? 1 : 0, key);
+        (current.kind === "response" || current.kind === "error") && current.responseSource !== "backfill" ? 1 : 0,
+        current.harness === "omp" ? current.ts : null,
+        current.harness === "omp" ? Number(current.interactive && next.status !== "ended") : null, key);
       if (eventId === undefined)
         this.sqlite.query("INSERT INTO events(session_key,ts,kind,detail) VALUES(?,?,?,?)").run(key, current.ts, current.kind, questionDetail);
       if (current.kind === "response" && current.text?.trim()) {
@@ -1550,9 +1561,12 @@ export class DashDB {
       accountAlias: s(row.account_alias_override) ?? s(row.account_alias), reportedAccountAlias: s(row.account_alias),
       accountAliasOverride: s(row.account_alias_override), displayNameOverride: s(row.display_name_override),
       ...(codexControl === undefined ? {} : { codexControl }),
-      project: this.projectFor(cwd),
-      status: row.status as Status, needsReason: s(row.needs_reason),
-      needsText: s(row.needs_text), pendingQuestionId: s(row.pending_question_id), pendingQuestion: this.pendingQuestion(row), lastPrompt: s(row.last_prompt), lastError: s(row.last_error),
+      project: this.projectFor(cwd), status: row.status as Status,
+      ...(row.omp_stale_status != null ? { stale: true } : {
+        needsReason: s(row.needs_reason), needsText: s(row.needs_text),
+        pendingQuestionId: s(row.pending_question_id), pendingQuestion: this.pendingQuestion(row),
+      }),
+      lastPrompt: s(row.last_prompt), lastError: s(row.last_error),
       lastNotification: s(row.last_notification), backgroundPending: bool(row.background_pending),
       interactive: bool(row.interactive), alive: bool(row.alive), pid: row.pid == null ? undefined : n(row.pid),
       transcriptPath: s(row.transcript_path), createdAt: n(row.created_at), lastActivity: n(row.last_activity),
@@ -1722,6 +1736,9 @@ export class DashDB {
     const ts = session.responses.at(-1)?.ts ?? Date.now();
     this.sqlite.transaction(() => {
       this.ensure({ ...session, ts });
+      // Importing a transcript is not evidence that its terminal is still open.
+      if (session.harness === "omp") this.sqlite.query(`UPDATE sessions SET omp_stale_status=status,status='ended'
+        WHERE key=? AND status!='ended' AND last_hook_event_ts IS NULL AND omp_seen_at IS NULL`).run(key);
       this.sqlite.query(`UPDATE sessions SET cwd=COALESCE(?,cwd),title=COALESCE(?,title),transcript_path=COALESCE(?,transcript_path),
         interactive=MAX(interactive,?),last_activity=MAX(last_activity,?) WHERE key=?`).run(
         value(session.cwd), value(session.title), value(session.transcriptPath), session.interactive ? 1 : 0, ts, key);
@@ -1730,6 +1747,27 @@ export class DashDB {
       }
     })();
     return this.getSession(key)!;
+  }
+  // Heartbeats are per terminal, never a complete machine snapshot. Keep them out of the activity timeline.
+  refreshOmpPresence(key: string, now: number): boolean {
+    return this.sqlite.query(`UPDATE sessions SET omp_seen_at=?,alive=1,dead_since=NULL,
+      status=COALESCE(omp_stale_status,status),omp_stale_status=NULL
+      WHERE key=? AND harness='omp' AND interactive=1 AND (status!='ended' OR omp_stale_status IS NOT NULL)`)
+      .run(now, key).changes === 1;
+  }
+  recordOmpHeartbeat(host: string, sessionId: string, now: number): SessionDTO | null {
+    const key = `${host}|omp|${sessionId}`;
+    const prior = this.sqlite.query("SELECT alive FROM sessions WHERE key=?").get(key) as Row | null;
+    if (!prior) this.ensure({ host, harness: "omp", sessionId, ts: now, interactive: true });
+    if (!this.refreshOmpPresence(key, now) || prior?.alive) return null;
+    return this.getSession(key);
+  }
+  sweepStaleOmp(now: number): SessionDTO[] {
+    // Only timeouts are reversible by presence; an explicit shutdown requires a new session event.
+    const expired = this.sqlite.query(`UPDATE sessions SET omp_stale_status=status,status='ended',
+      alive=0,pid=NULL,dead_since=? WHERE harness='omp' AND interactive=1 AND status!='ended'
+      AND COALESCE(omp_seen_at,last_hook_event_ts,0)<? RETURNING key`).all(now, now - 120_000) as Row[];
+    return expired.map(row => this.getSession(String(row.key))!);
   }
   markLiveness(harness: Harness, observed: LivenessRecord[], host: string, now = Date.now(), pidAlive: (pid: number) => boolean = (pid) => {
     try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
@@ -1741,20 +1779,25 @@ export class DashDB {
       const key = `${host}|${harness}|${record.sessionId}`;
       seen.add(key);
       const row = this.ensure({ host, harness, sessionId: record.sessionId, ts: now, cwd: record.cwd, title: undefined, interactive: true, transcriptPath: undefined, sessionKind: undefined });
+      if (harness === "omp" && row.status === "ended" && row.omp_stale_status == null) continue;
       const state: SessionState = {
-        status: row.status as Status, needsReason: s(row.needs_reason), needsText: s(row.needs_text),
+        status: (row.omp_stale_status ?? row.status) as Status, needsReason: s(row.needs_reason), needsText: s(row.needs_text),
         lastActivity: n(row.last_activity),
       };
       const next = (harness === "claude" || harness === "agy") ? reduceLiveness(state, record.detail, now, row.last_hook_event_ts == null ? undefined : n(row.last_hook_event_ts)) : state;
       this.sqlite.query(`UPDATE sessions SET alive=1,pid=?,display_name=COALESCE(?,display_name),cwd=COALESCE(?,cwd),
-        status=?,needs_reason=?,needs_text=?,dead_since=NULL,last_liveness_status=COALESCE(?,last_liveness_status) WHERE key=?`)
-        .run(value(record.pid), value(record.name), value(record.cwd), next.status, value(next.needsReason), value(next.needsText), value(record.detail), key);
+        status=?,needs_reason=?,needs_text=?,dead_since=NULL,last_liveness_status=COALESCE(?,last_liveness_status),
+        omp_seen_at=?,omp_stale_status=NULL WHERE key=?`)
+        .run(value(record.pid), value(record.name), value(record.cwd), next.status, value(next.needsReason), value(next.needsText),
+          value(record.detail), harness === "omp" ? now : null, key);
       if (record.detail && record.detail !== row.last_liveness_status) {
         this.sqlite.query("INSERT INTO events(session_key,ts,kind,detail) VALUES(?,?,'liveness',?)").run(key, now, record.detail);
       }
       changed.push(this.getSession(key)!);
     }
-    const prior = this.sqlite.query("SELECT key,pid FROM sessions WHERE host=? AND harness=? AND alive=1 AND status!='ended'").all(host,harness) as Row[];
+    // The OMP daemon can only report its own clients, not unrelated hook-only terminals.
+    const prior = this.sqlite.query(`SELECT key,pid FROM sessions WHERE host=? AND harness=? AND alive=1 AND status!='ended'
+      AND (harness!='omp' OR pid IS NOT NULL)`).all(host,harness) as Row[];
     for (const row of prior) {
       const key = String(row.key);
       if (seen.has(key)) continue;

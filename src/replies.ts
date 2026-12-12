@@ -183,13 +183,16 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
   };
   const wait = (harness: Harness, key: string, waiterId: string, started: number, waitMs: number,
     signal?: AbortSignal, commitCapable = false, peer = "loopback"): Promise<WaitResult> => {
-    if (db.getSession(key)?.status === "ended") return Promise.resolve({ status: 410 });
+    const session = db.getSession(key);
+    if (session?.status === "ended" && !session.stale) return Promise.resolve({ status: 410 });
     if (signal?.aborted) return Promise.resolve({ status: 204 });
     const current = waiters.get(key);
     if (current && current.waiterId !== waiterId) {
       if (current.started > started) return Promise.resolve({ status: 409 });
       finish(current, { status: 409 });
     } else if (current?.pending) finish(current, { status: 409 });
+    // Already-running extensions renew a session-specific long poll even before they load heartbeats.
+    if (harness === "omp" && session?.interactive) db.refreshOmpPresence(key, now());
     const waiter: Waiter = { key, harness, waiterId, started, commitCapable, peer };
     waiters.set(key, waiter);
     return new Promise<WaitResult>(resolve => {

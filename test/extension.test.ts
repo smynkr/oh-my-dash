@@ -138,6 +138,36 @@ const syntheticAskQuestions = [
     expect(() => fire("session_start")).not.toThrow();
   });
 
+  test("each idle TUI heartbeats independently until shutdown, even without a reply loop", () => {
+    const originalInterval = globalThis.setInterval, originalClear = globalThis.clearInterval;
+    const ticks = new Set<() => void>();
+    // Use the callback itself as the timer handle so the test can advance only the live timers.
+    globalThis.setInterval = ((fn: () => void) => { ticks.add(fn); return fn; }) as unknown as typeof setInterval;
+    globalThis.clearInterval = ((fn: () => void) => { ticks.delete(fn); }) as unknown as typeof clearInterval;
+    const other = { ...interactiveCtx, sessionManager: { getSessionId: () => "other-session" } };
+    try {
+      fire("session_start", {}, headlessCtx);
+      expect(ticks.size).toBe(0);
+      fire("session_start");
+      fire("session_start");
+      fire("session_start", {}, other);
+      posts.length = 0;
+      for (const tick of ticks) tick();
+      expect(posts.map(p => p.body)).toEqual([{ sessionId: "synthetic-session" }, { sessionId: "other-session" }]);
+      expect(posts[0].url).toBe("http://127.0.0.1:4777/ingest/liveness/omp");
+      expect(new Headers(posts[0].options.headers).get("X-Dash-Host")).toBe(resolveHost(process.env));
+      fire("session_shutdown");
+      posts.length = 0;
+      for (const tick of ticks) tick();
+      expect(posts.map(p => p.body)).toEqual([{ sessionId: "other-session" }]);
+      fire("session_shutdown", {}, other);
+      expect(ticks.size).toBe(0);
+    } finally {
+      globalThis.setInterval = originalInterval;
+      globalThis.clearInterval = originalClear;
+    }
+  });
+
   test("non-interactive context does not post", () => {
     fire("session_start", {}, headlessCtx);
     expect(posts).toHaveLength(0);

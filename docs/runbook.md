@@ -187,6 +187,8 @@ curl -fsS http://127.0.0.1:4777/healthz
 
 At startup, and on `POST /api/backfill`, the collector reads bounded tails of recent Claude Code and OMP transcripts within `DASH_BACKFILL_HOURS` and marks the imported responses as seen. Local liveness polls `claude agents --json` every 15 seconds. Remote clients push liveness on their own schedules, as described under [Optional Tailscale access](#optional-tailscale-access).
 
+**OMP terminals:** Each interactive session sends a heartbeat every 30 seconds, even with replies disabled. After more than two minutes without a heartbeat, live event, local presence or accepted reply poll for that session, the next liveness check hides it from Console and Feed. Choose **Show ended** to see it labeled **Stale**. Its output, unread state and last activity are retained. Reconnecting restores the session; a clean shutdown stays ended. A reporting machine does not keep its other sessions alive. Restart existing OMP terminals after updating the extension to enable heartbeats.
+
 Retention:
 
 - Terminal reply rows and their audit metadata are kept for 90 days and pruned in bounded batches. Reply text is purged when a reply reaches a terminal state; audit entries keep a text hash and a redacted preview.
