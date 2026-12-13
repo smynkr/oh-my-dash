@@ -1485,6 +1485,115 @@ test("empty remote heartbeats recover stale inventory while malformed reports ne
   expect(app.db.getSession(remoteKey)?.status).toBe("ended");
 });
 
+test("OMP heartbeats keep only their terminal visible, preserve history, and cannot undo shutdown", async () => {
+  let clock = 1_000_000;
+  app.close();
+  process.env.DASH_ALLOWED_HOSTS = "dash.tailnet.test";
+  process.env.DASH_ALLOWED_PEERS = "peer1=192.0.2.10";
+  app = createDashServer({ port: 0, tailnetPort: 0, dataPath: ":memory:", backfill: false, liveness: false,
+    now: () => clock, pollClaude: async () => [], pollOmp: async () => null });
+  base = `http://127.0.0.1:${app.server.port}`;
+  const post = (path: string, data: unknown, label = "peer1") => fetch(`http://127.0.0.1:${app.tailnetServer!.port}${path}`, {
+    method: "POST", headers: { ...remoteHeaders, "Content-Type": "application/json", "X-Dash-Host": label }, body: JSON.stringify(data),
+  });
+  const event = (sessionId: string, kind: string) => post("/ingest/omp", {
+    host: "peer1", harness: "omp", sessionId, kind, interactive: true, text: "retained output",
+  });
+  const beat = (sessionId: string, label?: string) => post("/ingest/liveness/omp", { sessionId }, label);
+  await event("silent", "response");
+  await event("idle", "session_start");
+  const silentKey = "peer1|omp|silent", idleKey = "peer1|omp|idle";
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  try {
+    await stream.nextFrame();
+    clock += 120_000;
+    await beat("idle");
+    await beat("silent", "different-peer");
+    await post("/ingest/liveness/omp", { sessionId: "silent", ts: clock + 86_400_000 });
+    expect((await post("/ingest/liveness/omp", null)).status).toBe(200);
+    expect(app.rejectedCount).toBe(1);
+    expect(app.malformedCount).toBe(2);
+    await app.runLiveness();
+    expect(app.db.listSessions()).toHaveLength(2);
+    clock++;
+    await app.runLiveness();
+    expect(await stream.nextEvent("session")).toMatchObject({ key: silentKey, stale: true, status: "ended", alive: false });
+    expect((await getJson("/api/sessions")).sessions).toEqual([expect.objectContaining({ key: idleKey })]);
+    expect(app.db.getSession(idleKey)).toMatchObject({ lastActivity: 1_000_000, alive: true, turnSeq: 0 });
+    expect((await getJson("/api/sessions?ended=1")).sessions).toContainEqual(
+      expect.objectContaining({ key: silentKey, stale: true, lastActivity: 1_000_000, turnSeq: 1, unreadCount: 1 }));
+    expect(app.db.sessionResponses(silentKey)?.responses[0]).toMatchObject({ text: "retained output", seen: false });
+    await beat("silent");
+    expect(await stream.nextEvent("session")).toMatchObject({ key: silentKey, status: "your_turn", alive: true, unreadCount: 1, turnSeq: 1 });
+    await event("silent", "session_end");
+    await beat("silent");
+    expect(app.db.getSession(silentKey)).toMatchObject({ status: "ended", alive: false });
+    expect(app.db.getSession(silentKey)?.stale).toBeUndefined();
+  } finally { await stream.close(); }
+});
+
+test("a local OMP heartbeat recovers a missed start but cannot refresh a different machine", async () => {
+  const post = (host: string, sessionId: string) => fetch(`${base}/ingest/liveness/omp`, {
+    method: "POST", headers: { "X-Dash-Host": host, "Content-Type": "application/json" }, body: JSON.stringify({ sessionId }),
+  });
+  await post("some-other-host", "lost");
+  await post(localHost(), "bad|id");
+  expect(app.db.listSessions()).toEqual([]);
+  await post(localHost(), "lost");
+  expect(app.db.listSessions()).toEqual([expect.objectContaining({
+    key: `${localHost()}|omp|lost`, status: "unknown", alive: true, interactive: true, turnSeq: 0, unreadCount: 0,
+  })]);
+});
+
+test("OMP backfill clears a legacy daemon PID and the first heartbeat broadcasts recovery", async () => {
+  const host = localHost(), sessionId = "legacy-terminal", key = `${host}|omp|${sessionId}`;
+  // Before heartbeat tracking, daemon-only rows had no hook timestamp or per-session receipt.
+  app.db.sqlite.query(`INSERT INTO sessions(key,host,harness,session_id,interactive,alive,pid,created_at,last_activity)
+    VALUES(?,?,'omp',?,1,1,321,1000,1000)`).run(key, host, sessionId);
+  const archived = app.db.addBackfill({ host, harness: "omp", sessionId, interactive: true,
+    transcriptPath: "/synthetic/transcript", responses: [{ ts: 2000, text: "History" }] });
+  expect(archived).toMatchObject({ status: "ended", stale: true, alive: false });
+  expect(archived.pid).toBeUndefined();
+  expect(app.db.listSessions()).toEqual([]);
+
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  try {
+    await stream.nextFrame();
+    await fetch(`${base}/ingest/liveness/omp`, { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dash-Host": host }, body: JSON.stringify({ sessionId }) });
+    const recovery = await stream.nextEvent("session");
+    expect(recovery).toMatchObject({ key, status: "unknown", alive: true, lastActivity: 2000, unreadCount: 0 });
+    expect(recovery.stale).toBeUndefined();
+    expect(recovery.pid).toBeUndefined();
+    expect(app.db.listSessions()[0].lastResponses[0].text).toBe("History");
+  } finally { await stream.close(); }
+});
+
+test("OMP presence survives restarts, local daemon gaps and backfill without inventing user activity", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dash-omp-heartbeat-"));
+  const path = join(dir, "dash.sqlite");
+  const host = localHost(), key = `${host}|omp|live`;
+  let db = new DashDB(path);
+  try {
+    const event = { host, harness: "omp" as const, sessionId: "live", interactive: true, ts: 100_000 };
+    db.applyEvent({ ...event, kind: "prompt", text: "Work" });
+    db.recordOmpHeartbeat(host, "live", 210_000);
+    db.close();
+    db = new DashDB(path);
+    db.markLiveness("omp", [], host, 220_001);
+    expect(db.sweepStaleOmp(220_001)).toEqual([]);
+    expect(db.getSession(key)).toMatchObject({ status: "working", alive: true, lastActivity: 100_000 });
+    db.addBackfill({ ...event, sessionId: "archived", transcriptPath: "/synthetic/transcript", responses: [{ ts: 300_000, text: "History" }] });
+    expect(db.listSessions().map(s => s.key)).toEqual([key]);
+    expect(db.sweepStaleOmp(330_001).map(s => s.key)).toEqual([key]);
+    expect(db.applyEvent({ ...event, kind: "response", text: "Done", ts: 331_000 }))
+      .toMatchObject({ status: "your_turn", alive: true, unreadCount: 1 });
+    db.markLiveness("omp", [{ host, sessionId: "live", harness: "omp", pid: 42 }], host, 451_000);
+    expect(db.sweepStaleOmp(451_001)).toEqual([]);
+    expect(db.getSession(key)?.lastActivity).toBe(331_000);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("successful empty local polls record receipts while unsupported or failed OMP polls do not", async () => {
   let clock = 3_000_000;
   let claudeFails = false;

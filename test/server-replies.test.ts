@@ -238,6 +238,28 @@ test("OMP ask replies accept only the exact pending question identity", async ()
   }), 409, { refused: true, reason: "session_ended" });
 });
 
+test("an older OMP terminal's accepted reply poll restores only a timed-out session", async () => {
+  setup(true);
+  const session = seed("omp");
+  nowMs += 120_001;
+  expect(app!.db.sweepStaleOmp(nowMs)[0]?.stale).toBe(true);
+  const stream = await connectSse();
+  const controller = new AbortController();
+  const poll = fetch(base + waitPath("omp"), { signal: controller.signal }).catch(error => {
+    if (error.name !== "AbortError") throw error;
+  });
+  try {
+    await waitFor(async () => (await waiterCount("omp")) === 1, "OMP did not reconnect");
+    expect(await stream.nextEvent("session")).toMatchObject({
+      key: session.key, status: "your_turn", alive: true, lastActivity: session.lastActivity,
+    });
+    expect(app!.db.getSession(session.key)).toMatchObject({ status: "your_turn", alive: true, lastActivity: session.lastActivity });
+    expect(app!.db.sweepStaleOmp(nowMs + 120_000)).toEqual([]);
+  } finally { controller.abort(); await poll; await stream.close(); }
+  app!.db.applyEvent({ host: session.host, harness: "omp", sessionId: sid, kind: "session_end", ts: ++nowMs, interactive: true });
+  expect((await fetch(base + waitPath("omp"))).status).toBe(410);
+});
+
 test("web Rec auth'd action is turn-bound and refused when stale or not deliverable", async () => {
   const baseUrl = setup(true);
   const session = seed("claude");

@@ -143,9 +143,9 @@ export function createDashServer(options: ServerOptions = {}) {
   const topicsEnabled = process.env.DASH_TG_TOPICS === "1";
   const decisionsEnabled = process.env.DASH_REPLIES === "1";
   const codexEnabled = process.env.DASH_CODEX === "1";
-  const codexLoopbackHostLabels = new Set([localHost()]);
-  const configuredCodexHost = process.env.DASH_HOST?.trim();
-  if (configuredCodexHost && hostLabel(configuredCodexHost)) codexLoopbackHostLabels.add(configuredCodexHost);
+  const loopbackHostLabels = new Set([localHost()]);
+  const configuredHost = process.env.DASH_HOST?.trim();
+  if (configuredHost && hostLabel(configuredHost)) loopbackHostLabels.add(configuredHost);
   const judgeEnabled = decisionsEnabled && process.env.DASH_JUDGE === "1";
   const dataDir = options.dataPath && options.dataPath !== ":memory:" ? dirname(resolve(options.dataPath)) : resolve(process.env.DASH_DATA ?? join(root,"data"));
   const db = new DashDB(options.dataPath ?? join(dataDir, "dash.sqlite"), { topicsEnabled, decisionsEnabled, judgeEnabled });
@@ -468,9 +468,10 @@ export function createDashServer(options: ServerOptions = {}) {
       if (Array.isArray(omp)) {
         db.recordSourceReport(localHost(), now(), true);
         emitSources();
-        for (const dto of db.markLiveness("omp", omp, localHost())) send(dto);
+        for (const dto of db.markLiveness("omp", omp, localHost(), now())) send(dto);
       }
     } catch (error) { reportError("omp liveness", error); }
+    for (const dto of db.sweepStaleOmp(now())) send(dto);
     const defaultPollAgy = options.pollClaude || options.pollOmp ? async () => null : pollAgySessions;
     try {
       const agy = await (options.pollAgy ?? defaultPollAgy)();
@@ -505,7 +506,7 @@ export function createDashServer(options: ServerOptions = {}) {
     const path = url.pathname;
     const ingestPath = path.startsWith("/ingest/");
     const ingest = request.method === "POST" && (path === "/ingest/claude" || path === "/ingest/omp" || path === "/ingest/agy" ||
-      path === "/ingest/liveness/claude" || path === "/ingest/liveness/agy" ||
+      path === "/ingest/liveness/claude" || path === "/ingest/liveness/agy" || path === "/ingest/liveness/omp" ||
       (codexEnabled && (path === "/ingest/codex" || path === "/ingest/liveness/codex")));
     const loopbackHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
     const extraHosts = new Set((process.env.DASH_ALLOWED_HOSTS ?? "").split(",").map(h => h.trim().toLowerCase()).filter(Boolean));
@@ -734,7 +735,7 @@ export function createDashServer(options: ServerOptions = {}) {
         const targetSessionHost = harness === "codex" ? db.getSession(key)?.host : undefined;
         const loopbackHostAllowed = harness === "codex"
           ? label === null || (hostLabel(label) &&
-            codexLoopbackHostLabels.has(label) && targetSessionHost === label)
+            loopbackHostLabels.has(label) && targetSessionHost === label)
           : label === null || label === localHost();
         if (listener === "loopback" ? !loopbackHostAllowed :
           (!hostLabel(label) || label === localHost() || (peers.get(peer) !== "*" && label !== peers.get(peer))))
@@ -773,7 +774,7 @@ export function createDashServer(options: ServerOptions = {}) {
         const replyHostLabel = label ?? localHost();
         const replyHostMatches = !!reply && hostLabel(replyHostLabel) && reply.sessionKey.startsWith(`${replyHostLabel}|`);
         const codexLoopbackHostAllowed = label === null ||
-          (hostLabel(label) && codexLoopbackHostLabels.has(label));
+          (hostLabel(label) && loopbackHostLabels.has(label));
         if (listener === "loopback"
           ? (codexControl ? (!codexLoopbackHostAllowed || !replyHostMatches) : label !== null && label !== localHost())
           : (!hostLabel(label) || label === localHost() || (peers.get(peer) !== "*" && label !== peers.get(peer)) ||
@@ -806,6 +807,20 @@ export function createDashServer(options: ServerOptions = {}) {
         if (boundLabel && boundLabel !== "*" && (path === "/ingest/omp"
           ? (body as Record<string, unknown> | null)?.host !== boundLabel
           : request.headers.get("X-Dash-Host") !== boundLabel)) { rejected++; return ack(); }
+        if (path === "/ingest/liveness/omp") {
+          const host = request.headers.get("X-Dash-Host");
+          const sessionId = (body as Record<string, unknown> | null)?.sessionId;
+          if (!hostLabel(host) || typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) ||
+              Object.keys(body as object).length !== 1) { malformed++; return ack(); }
+          if (listener === "loopback" ? !loopbackHostLabels.has(host) : host === localHost()) { rejected++; return ack(); }
+          const acceptedAt = now();
+          const changed = db.recordOmpHeartbeat(host, sessionId, acceptedAt);
+          db.recordSourceReport(host, acceptedAt, true);
+          if (listener === "tailnet") lastRemoteLiveness.set(host, acceptedAt);
+          emitSources();
+          if (changed) emitSession(changed);
+          return ack();
+        }
         if (path === "/ingest/liveness/claude" || path === "/ingest/liveness/agy") {
           const livenessHarness = path.endsWith("agy") ? "agy" : "claude";
           const remoteHost = (request.headers.get("x-dash-host") ?? "").split(".")[0];

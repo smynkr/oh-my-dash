@@ -99,6 +99,23 @@ function install(pi: Pi): void {
   const approvals = new Map<string, number>();
   const fenceBySession = new Map<string, FenceState>();
   const loops = new Map<string, AbortController>();
+  const heartbeats = new Map<string, NodeJS.Timeout>();
+
+  function startHeartbeat(sessionId: string): void {
+    if (!sessionId || heartbeats.has(sessionId)) return;
+    const url = new URL("/ingest/liveness/omp", process.env.DASH_URL || DEFAULT_URL);
+    const body = JSON.stringify({ sessionId });
+    const timer = setInterval(async () => {
+      try {
+        await fetch(url, {
+          method: "POST", headers: { "content-type": "application/json", "X-Dash-Host": host },
+          body, signal: AbortSignal.timeout(5000), redirect: "error",
+        });
+      } catch { /* An offline hub must not interrupt the terminal. */ }
+    }, 30_000);
+    timer.unref?.();
+    heartbeats.set(sessionId, timer);
+  }
 
   function rememberContext(event: AnyRecord, ctx: Context): string {
     const id = sessionKey(event, ctx);
@@ -462,7 +479,10 @@ function install(pi: Pi): void {
     try {
       emit("session_start", event, ctx);
       const id = rememberContext(event, ctx);
-      if (isInteractive(ctx)) startReplyLoop(id);
+      if (isInteractive(ctx)) {
+        startReplyLoop(id);
+        startHeartbeat(id);
+      }
     } catch { /* Never escape OMP callbacks. */ }
   });
 
@@ -529,6 +549,8 @@ function install(pi: Pi): void {
       const id = rememberContext(event, ctx);
       loops.get(id)?.abort();
       loops.delete(id);
+      clearInterval(heartbeats.get(id));
+      heartbeats.delete(id);
       askPending.delete(id);
       questionIdentityBySession.delete(id);
       approvals.delete(id);
