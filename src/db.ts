@@ -23,6 +23,8 @@ const value = (v: unknown) => v === undefined ? null : v;
 const n = (v: unknown) => Number(v ?? 0);
 const s = (v: unknown) => v == null ? undefined : String(v);
 const bool = (v: unknown) => !!n(v);
+// Backfill and timeout must both clear old process evidence so the next heartbeat publishes recovery.
+const ompStaleFields = "omp_stale_status=status,status='ended',alive=0,pid=NULL,dead_since=?";
 
 export interface SessionDTO {
   key: string; host: string; harness: Harness; sessionId: string; cwd?: string; title?: string;
@@ -1737,8 +1739,8 @@ export class DashDB {
     this.sqlite.transaction(() => {
       this.ensure({ ...session, ts });
       // Importing a transcript is not evidence that its terminal is still open.
-      if (session.harness === "omp") this.sqlite.query(`UPDATE sessions SET omp_stale_status=status,status='ended'
-        WHERE key=? AND status!='ended' AND last_hook_event_ts IS NULL AND omp_seen_at IS NULL`).run(key);
+      if (session.harness === "omp") this.sqlite.query(`UPDATE sessions SET ${ompStaleFields}
+        WHERE key=? AND status!='ended' AND last_hook_event_ts IS NULL AND omp_seen_at IS NULL`).run(Date.now(), key);
       this.sqlite.query(`UPDATE sessions SET cwd=COALESCE(?,cwd),title=COALESCE(?,title),transcript_path=COALESCE(?,transcript_path),
         interactive=MAX(interactive,?),last_activity=MAX(last_activity,?) WHERE key=?`).run(
         value(session.cwd), value(session.title), value(session.transcriptPath), session.interactive ? 1 : 0, ts, key);
@@ -1764,8 +1766,8 @@ export class DashDB {
   }
   sweepStaleOmp(now: number): SessionDTO[] {
     // Only timeouts are reversible by presence; an explicit shutdown requires a new session event.
-    const expired = this.sqlite.query(`UPDATE sessions SET omp_stale_status=status,status='ended',
-      alive=0,pid=NULL,dead_since=? WHERE harness='omp' AND interactive=1 AND status!='ended'
+    const expired = this.sqlite.query(`UPDATE sessions SET ${ompStaleFields}
+      WHERE harness='omp' AND interactive=1 AND status!='ended'
       AND COALESCE(omp_seen_at,last_hook_event_ts,0)<? RETURNING key`).all(now, now - 120_000) as Row[];
     return expired.map(row => this.getSession(String(row.key))!);
   }

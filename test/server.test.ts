@@ -1510,8 +1510,9 @@ test("OMP heartbeats keep only their terminal visible, preserve history, and can
     await beat("idle");
     await beat("silent", "different-peer");
     await post("/ingest/liveness/omp", { sessionId: "silent", ts: clock + 86_400_000 });
+    expect((await post("/ingest/liveness/omp", null)).status).toBe(200);
     expect(app.rejectedCount).toBe(1);
-    expect(app.malformedCount).toBe(1);
+    expect(app.malformedCount).toBe(2);
     await app.runLiveness();
     expect(app.db.listSessions()).toHaveLength(2);
     clock++;
@@ -1542,6 +1543,30 @@ test("a local OMP heartbeat recovers a missed start but cannot refresh a differe
   expect(app.db.listSessions()).toEqual([expect.objectContaining({
     key: `${localHost()}|omp|lost`, status: "unknown", alive: true, interactive: true, turnSeq: 0, unreadCount: 0,
   })]);
+});
+
+test("OMP backfill clears a legacy daemon PID and the first heartbeat broadcasts recovery", async () => {
+  const host = localHost(), sessionId = "legacy-terminal", key = `${host}|omp|${sessionId}`;
+  // Before heartbeat tracking, daemon-only rows had no hook timestamp or per-session receipt.
+  app.db.sqlite.query(`INSERT INTO sessions(key,host,harness,session_id,interactive,alive,pid,created_at,last_activity)
+    VALUES(?,?,'omp',?,1,1,321,1000,1000)`).run(key, host, sessionId);
+  const archived = app.db.addBackfill({ host, harness: "omp", sessionId, interactive: true,
+    transcriptPath: "/synthetic/transcript", responses: [{ ts: 2000, text: "History" }] });
+  expect(archived).toMatchObject({ status: "ended", stale: true, alive: false });
+  expect(archived.pid).toBeUndefined();
+  expect(app.db.listSessions()).toEqual([]);
+
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  try {
+    await stream.nextFrame();
+    await fetch(`${base}/ingest/liveness/omp`, { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dash-Host": host }, body: JSON.stringify({ sessionId }) });
+    const recovery = await stream.nextEvent("session");
+    expect(recovery).toMatchObject({ key, status: "unknown", alive: true, lastActivity: 2000, unreadCount: 0 });
+    expect(recovery.stale).toBeUndefined();
+    expect(recovery.pid).toBeUndefined();
+    expect(app.db.listSessions()[0].lastResponses[0].text).toBe("History");
+  } finally { await stream.close(); }
 });
 
 test("OMP presence survives restarts, local daemon gaps and backfill without inventing user activity", () => {
