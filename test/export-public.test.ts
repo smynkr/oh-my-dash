@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportPublic, parseArgs } from "../scripts/export-public.ts";
+import { exportPublic, parseArgs, scanTexts, stageForScan } from "../scripts/export-public.ts";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -18,6 +18,8 @@ async function repo(files: Record<string, string>): Promise<string> {
   git(dir, "add", "-A"); git(dir, "commit", "-qm", "init");
   return dir;
 }
+/** ASCII text as UTF-16 or UTF-32 would store it: every character padded to `width` bytes with NUL bytes, after or before it. */
+const wide = (text: string, width: number, bigEndian = false) => [...text].map(char => bigEndian ? "\0".repeat(width - 1) + char : char + "\0".repeat(width - 1)).join("");
 const pkg = (extra: Record<string, unknown>) => JSON.stringify({ name: "x", private: true, type: "module", ...extra }, null, 2) + "\n";
 
 test("exports code paths, keeps the public identity and public-owned docs, and deletes files removed in dash", async () => {
@@ -50,7 +52,10 @@ test("a private identifier or tailnet address blocks the export before the targe
 
 test("identifiers in binary files or file paths, and target symlinks, block the export", async () => {
   const binary = "\u0000\u0001secret-host\u0000";
-  for (const files of [{ "public/logo.bin": binary }, { "src/secret-host.ts": "export {};\n" }]) {
+  // Windows PowerShell 5 writes redirected output as UTF-16, so a script or note saved that way must be scanned as text too.
+  const note = "# setup\n$hub = \"Secret-Host.example\"\n";
+  for (const files of ([{ "public/logo.bin": binary }, { "src/secret-host.ts": "export {};\n" }, { "scripts/setup.ps1": wide(note, 2) },
+    { "scripts/setup.ps1": wide(note, 2, true) }, { "scripts/setup.ps1": wide(note, 4) }] as Record<string, string>[])) {
     const dash = await repo({ ".export-deny": "secret-host\n", "package.json": pkg({}), ...files });
     const omd = await repo({ "src/a.ts": "old\n", "package.json": pkg({ name: "oh-my-dash" }) });
     await expect(exportPublic({ ...parseArgs(["--target", omd]), repo: dash })).rejects.toThrow("private identifiers");
@@ -62,6 +67,26 @@ test("identifiers in binary files or file paths, and target symlinks, block the 
   await expect(exportPublic({ ...parseArgs(["--target", omd]), repo: dash })).rejects.toThrow("symlinks under export paths: src/a.ts");
 });
 
+test("a file with NUL bytes is scanned as it is and again without them", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  expect(scanTexts(bytes("plain text\n"))).toEqual(["plain text\n"]);
+  expect(scanTexts(bytes(wide("ab\ncd", 2)))).toEqual(["a\0b\0\n\0c\0d\0", "ab\ncd"]);
+  // Bytes that are not valid UTF-8 survive in the latin1 reading, so ASCII beside them still matches.
+  expect(scanTexts(new Uint8Array([0, 0xff, 0x68, 0x69]))).toEqual(["\0\u00ffhi", "\u00ffhi"]);
+});
+
+test("the copy without NUL bytes never replaces a file that gitleaks has to scan", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dash-stage-")); dirs.push(root);
+  const file = (text: string) => ({ bytes: new TextEncoder().encode(text), mode: "100644" });
+  // Each plain file sits where a shared directory would put the stripped copy of "x".
+  await stageForScan(root, new Map([["x", file(wide("wide\n", 2))], ["without-nul/x", file("plain\n")], ["__without-nul__/x", file("plain too\n")]]));
+  expect(await readFile(join(root, "as-exported/x"), "utf8")).toBe(wide("wide\n", 2));
+  expect(await readFile(join(root, "as-exported/without-nul/x"), "utf8")).toBe("plain\n");
+  expect(await readFile(join(root, "as-exported/__without-nul__/x"), "utf8")).toBe("plain too\n");
+  expect(await readFile(join(root, "without-nul/x"), "utf8")).toBe("wide\n");
+  expect(await stat(join(root, "without-nul/without-nul")).catch(() => null)).toBeNull();
+});
+
 test("a gitleaks finding blocks the export and a dirty target is refused", async () => {
   // Synthetic credential assembled at runtime so this file never holds a literal secret.
   const key = ["AKIA", "Q3EGOVFTXYZ7ABCD"].join(""), secret = ["wJalrXUtnFEMI", "K7MDENGbPxRfiCYEXAMPLEKEYzz"].join("/");
@@ -69,6 +94,10 @@ test("a gitleaks finding blocks the export and a dirty target is refused", async
   const omd = await repo({ "src/a.ts": "old\n", "package.json": pkg({ name: "oh-my-dash" }) });
   await expect(exportPublic({ ...parseArgs(["--target", omd]), repo: dash })).rejects.toThrow("gitleaks blocked");
   expect(await readFile(join(omd, "src/a.ts"), "utf8")).toBe("old\n");
+  // The same credential in a file saved as UTF-16, which gitleaks does not read as text.
+  const utf16 = await repo({ ".export-deny": "secret-host\n", "scripts/keys.ps1": wide(`$aws = @{ id = "${key}"; secret = "${secret}" }\n`, 2), "package.json": pkg({}) });
+  await expect(exportPublic({ ...parseArgs(["--target", omd]), repo: utf16 })).rejects.toThrow("gitleaks blocked");
+  expect(git(omd, "status", "--porcelain")).toBe("");
   await writeFile(join(omd, "stray.txt"), "x");
   await expect(exportPublic({ ...parseArgs(["--target", omd]), repo: dash })).rejects.toThrow("not clean");
 });

@@ -8,7 +8,7 @@ import type { SessionCapabilities, SessionWithCapabilities } from "../src/capabi
 import { SseReader } from "./sse.ts";
 
 type App = ReturnType<typeof createDashServer>;
-type Harness = "claude" | "omp";
+type Harness = "claude" | "omp" | "agy";
 type ReplyHealth = { replies: { waiters: Record<Harness, number> } };
 let app: App | undefined;
 let base = "";
@@ -87,7 +87,7 @@ async function waitFor(predicate: () => Promise<boolean>, message: string) {
 }
 
 async function waiterCount(harness: Harness) {
-  const health: ReplyHealth = await (await fetch(base + "/healthz")).json();
+  const health: ReplyHealth = await (await fetch(base + "/healthz")).json() as ReplyHealth;
   return health.replies.waiters[harness];
 }
 
@@ -329,7 +329,7 @@ test("listed but unowned Codex threads expose turn/start only and can lease it f
     host:localHost(),harness:"codex",sessionId:"unloaded_codex_session",kind:"session_start",ts:nowMs,interactive:true,
     codexControl:{ source:"vscode",appServerOwned:false,turnStart:true,turnSteer:true,turnInterrupt:true,activeTurnId:null },
   });
-  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json();
+  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json() as SessionCapabilities;
   expect(capabilities.actions.message).toMatchObject({ status:"supported" });
   expect(capabilities.actions.steer).toMatchObject({ status:"unavailable",code:"codex_not_owned" });
   expect(capabilities.actions.interrupt).toMatchObject({ status:"unavailable",code:"codex_not_owned" });
@@ -779,7 +779,7 @@ test("capabilities remain queryable with replies disabled and do not claim liven
   const session = seed("claude");
   const response = await fetch(baseUrl + apiCapabilitiesPath(session.key));
   expect(response.status).toBe(200);
-  const capabilities: SessionCapabilities = await response.json();
+  const capabilities: SessionCapabilities = await response.json() as SessionCapabilities;
   expect(capabilities.actions.message).toMatchObject({ status: "unavailable", code: "disabled" });
   expect(capabilities.actions.view).toMatchObject({ status: "supported" });
   expect(capabilities.actions.approve.status).toBe("unavailable");
@@ -811,7 +811,7 @@ test("Codex steer and interrupt capabilities are disabled when replies are disab
   const baseUrl = setup(false), host = localHost(), sessionId = "codex_disabled_capabilities";
   const session = app!.db.applyEvent({ host, harness:"codex", sessionId, kind:"session_start", ts:nowMs, interactive:true,
     codexControl:{ source:"appServer",appServerOwned:true,turnStart:true,turnSteer:true,turnInterrupt:true,activeTurnId:"active_turn" } });
-  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json();
+  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json() as SessionCapabilities;
   expect(capabilities.actions.message).toMatchObject({ status:"unavailable",code:"disabled" });
   expect(capabilities.actions.steer).toMatchObject({ status:"unavailable",code:"disabled" });
   expect(capabilities.actions.interrupt).toMatchObject({ status:"unavailable",code:"disabled" });
@@ -826,7 +826,7 @@ test("retained output with an unroutable identity does not advertise message sup
     host: localHost(), harness: "omp", sessionId, kind: "response",
     text: "Retained source output", interactive: true,
   });
-  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(key))).json();
+  const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(key))).json() as SessionCapabilities;
   expect(capabilities.actions.view.status).toBe("supported");
   expect(capabilities.actions.message).toMatchObject({ status: "unavailable", code: "invalid_key" });
   await expectExactJson(await apiJson(baseUrl + apiReplyPath(key), { text: "Do not queue" }), 400,
@@ -838,7 +838,7 @@ test("message refusals match capabilities for native dialogs and retained ended 
   const baseUrl = setup(true);
   const claude = seed("claude");
   app!.db.sqlite.query("UPDATE sessions SET status='needs_input', needs_reason='question' WHERE key=?").run(claude.key);
-  const claudeCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(claude.key))).json();
+  const claudeCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(claude.key))).json() as SessionCapabilities;
   expect(claudeCapabilities.actions.message).toMatchObject({ status: "unavailable", code: "claude_dialog" });
   expect(claudeCapabilities.actions.structuredQuestion).toMatchObject({ status: "unavailable", code: "claude_dialog" });
   await expectExactJson(await apiJson(baseUrl + apiReplyPath(claude.key), { text: "synthetic answer" }), 409,
@@ -851,7 +851,7 @@ test("message refusals match capabilities for native dialogs and retained ended 
 
   const omp = seed("omp");
   app!.db.sqlite.query("UPDATE sessions SET status='needs_input', needs_reason='permission' WHERE key=?").run(omp.key);
-  const ompCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(omp.key))).json();
+  const ompCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(omp.key))).json() as SessionCapabilities;
   expect(ompCapabilities.actions.message).toMatchObject({ status: "unavailable", code: "omp_approval" });
   expect(ompCapabilities.actions.structuredQuestion).toMatchObject({ status: "unknown", code: "feature_unreported" });
   await expectExactJson(await apiJson(baseUrl + apiReplyPath(omp.key), { text: "synthetic approval answer" }), 409,
@@ -860,14 +860,14 @@ test("message refusals match capabilities for native dialogs and retained ended 
   const ended = app!.db.applyEvent({ host: localHost(), harness: "claude", sessionId: "ended_session", kind: "session_start", ts: nowMs + 1, interactive: true });
   app!.db.applyEvent({ host: ended.host, harness: ended.harness, sessionId: ended.sessionId, kind: "response", ts: nowMs + 2, text: "retained synthetic output", interactive: true });
   app!.db.applyEvent({ host: ended.host, harness: ended.harness, sessionId: ended.sessionId, kind: "session_end", ts: nowMs + 3, interactive: true });
-  const endedCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(ended.key))).json();
+  const endedCapabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(ended.key))).json() as SessionCapabilities;
   expect(endedCapabilities.actions.view).toMatchObject({ status: "supported" });
   expect(endedCapabilities.actions.message).toMatchObject({ status: "unavailable", code: "session_ended" });
   expect(endedCapabilities.delivery.status).toBe("unavailable");
   await expectExactJson(await apiJson(baseUrl + apiReplyPath(ended.key), { text: "synthetic ended reply" }), 409,
     { refused: true, reason: endedCapabilities.actions.message.code });
 
-  const listed: { sessions: SessionWithCapabilities[] } = await (await fetch(baseUrl + "/api/sessions?ended=1")).json();
+  const listed: { sessions: SessionWithCapabilities[] } = await (await fetch(baseUrl + "/api/sessions?ended=1")).json() as { sessions: SessionWithCapabilities[] };
   const retained = listed.sessions.find(row => row.key === ended.key);
   expect(retained?.lastResponses[0]?.text).toBe("retained synthetic output");
 });
@@ -875,7 +875,7 @@ test("message refusals match capabilities for native dialogs and retained ended 
 test("delivery observation is tied to a pending waiter and the hub-clock expiry", async () => {
   const baseUrl = setup(true);
   const session = seed("omp");
-  const initial: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json();
+  const initial: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json() as SessionCapabilities;
   expect(initial.actions.message.status).toBe("supported");
   expect(initial.delivery.status).toBe("unknown");
   const stream = await connectSse();
@@ -885,7 +885,7 @@ test("delivery observation is tied to a pending waiter and the hub-clock expiry"
   try {
     await waitFor(async () => (await waiterCount("omp")) === 1, "OMP waiter did not register");
     const response = await fetch(baseUrl + apiCapabilitiesPath(session.key));
-    const capabilities: SessionCapabilities = await response.json();
+    const capabilities: SessionCapabilities = await response.json() as SessionCapabilities;
     expect(response.status).toBe(200);
     expect(capabilities.delivery).toMatchObject({
       status: "observed",
@@ -895,7 +895,7 @@ test("delivery observation is tied to a pending waiter and the hub-clock expiry"
     });
 
     nowMs += 1;
-    const refreshed: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json();
+    const refreshed: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json() as SessionCapabilities;
     expect(refreshed.delivery).toEqual(capabilities.delivery);
 
     const event = parseSse(await stream.nextFrame());
@@ -903,7 +903,7 @@ test("delivery observation is tied to a pending waiter and the hub-clock expiry"
     expect(event.data?.capabilities).toEqual(capabilities);
 
     nowMs += 54_999;
-    const expired: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json();
+    const expired: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(session.key))).json() as SessionCapabilities;
     expect(expired.delivery.status).toBe("unknown");
   } finally {
     abort.abort();
@@ -919,7 +919,7 @@ test("delivery protocols identify Claude waiters and legacy OMP waits", async ()
   const claudePending = fetch(baseUrl + waitPath("claude").replace("&wait=1", "&wait=55"), { signal: claudeAbort.signal });
   try {
     await waitFor(async () => (await waiterCount("claude")) === 1, "Claude waiter did not register");
-    const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(claude.key))).json();
+    const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(claude.key))).json() as SessionCapabilities;
     expect(capabilities.delivery).toMatchObject({ status: "observed", protocol: "claude-waiter", observedAt: nowMs, expiresAt: nowMs + 55_000 });
   } finally {
     claudeAbort.abort();
@@ -931,7 +931,7 @@ test("delivery protocols identify Claude waiters and legacy OMP waits", async ()
   const ompPending = fetch(baseUrl + waitPath("omp").replace("&wait=1", "&wait=55"), { signal: ompAbort.signal });
   try {
     await waitFor(async () => (await waiterCount("omp")) === 1, "OMP waiter did not register");
-    const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(omp.key))).json();
+    const capabilities: SessionCapabilities = await (await fetch(baseUrl + apiCapabilitiesPath(omp.key))).json() as SessionCapabilities;
     expect(capabilities.delivery).toMatchObject({ status: "observed", protocol: "omp-legacy", observedAt: nowMs, expiresAt: nowMs + 55_000 });
   } finally {
     ompAbort.abort();

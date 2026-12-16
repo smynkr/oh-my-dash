@@ -1,7 +1,7 @@
 export class SseReader {
   private buffer = "";
   private readonly decoder = new TextDecoder();
-  constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
+  constructor(private readonly reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel">) {}
   async nextFrame() {
     while (true) {
       const separator = this.buffer.indexOf("\n\n");

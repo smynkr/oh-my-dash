@@ -844,11 +844,11 @@ describe("Codex app-server adapter", () => {
         threadId,title:"Restart ownership",turnsFile,
         turnAfterStart:activeTurn(turnId,"turn before restart"),
       }},loadedThreads:[]},
-      spawnImpl:(command,args,spawnOptions) => {
+      spawnImpl:((command: string, args: readonly string[], spawnOptions: SpawnOptions) => {
         const child = spawn(command,args,spawnOptions);
         children.push(child);
         return child;
-      },
+      }) as NonNullable<CodexAdapterOptions["spawnImpl"]>,
     });
     await adapter.waitForReady(5_000);
     const session = sessionIdFor("OwnedRestart",threadId), target = sessionKey("codex-test-host",session);
@@ -1401,14 +1401,14 @@ describe("Codex app-server adapter", () => {
     const hub = new FakeControlHub();
     activeHub = hub;
     let commitAttempts = 0;
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl = (async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.pathname === "/reply/commit" && ++commitAttempts === 1) {
         changes.notify();
         throw new TypeError("synthetic transport failure");
       }
       return fetch(input, init);
-    };
+    }) as typeof fetch;
     const threadId = "commit_retry_thread";
     const { adapter } = startAdapter({
       identities: [{ accountAlias:"CommitRetry",codeHome:home }],
@@ -1572,7 +1572,7 @@ describe("Codex app-server adapter", () => {
       identities: [{ accountAlias:"EarlyExit",codeHome:home }],
       fixture: { profiles: { [basename(home)]: { threadId:"early_exit_thread" } }, exitMethods: ["thread/loaded/list"] },
       restartDelayMs: 50,
-      spawnImpl: (command, args, spawnOptions) => { launches.push(Date.now()); return spawn(command, args, spawnOptions ?? {}); },
+      spawnImpl: ((command: string, args: readonly string[], spawnOptions?: SpawnOptions) => { launches.push(Date.now()); return spawn(command, args, spawnOptions ?? {}); }) as NonNullable<CodexAdapterOptions["spawnImpl"]>,
     });
     await waitFor(() => launches.length >= 5, 8_000);
     adapter.close();
@@ -1589,12 +1589,12 @@ describe("Codex app-server adapter", () => {
       identities: [{ accountAlias:"StableCrash",codeHome:home }],
       fixture: { profiles: { [basename(home)]: { threadId:"stable_crash_thread" } }, crashFirstLaunch: true, crashDelayMs: 500 },
       restartDelayMs: 50,
-      spawnImpl: (command, args, spawnOptions) => {
+      spawnImpl: ((command: string, args: readonly string[], spawnOptions?: SpawnOptions) => {
         launches.push(Date.now());
         const child = spawn(command, args, spawnOptions ?? {});
         child.once("exit", () => exits.push(Date.now()));
         return child;
-      },
+      }) as NonNullable<CodexAdapterOptions["spawnImpl"]>,
     });
     await waitFor(() => launches.length >= 2 && adapter.health().identities[0]?.state === "ready", 8_000);
     expect(launches[1]! - exits[0]!).toBeLessThan(1_000);

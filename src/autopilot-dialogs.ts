@@ -115,6 +115,7 @@ export type DialogReleaseReason =
   | "rate"
   | "delay_cap"
   | "duplicate"
+  | "replaced"
   | "hold_unavailable";
 
 export interface DialogHoldPlan {
@@ -218,6 +219,7 @@ export interface AutopilotDialogs {
   takeElapsed(invocationId: string): number | undefined;
   observeOutcome(outcome: "owner_answered" | "terminal_released" | "expired" | "stale" | "replaced", elapsedMs: number): void;
   metrics(): AutopilotDialogMetrics;
+  readonly gate: AutopilotDialogGate;
 }
 
 interface CurrentInvocation {

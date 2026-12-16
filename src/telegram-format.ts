@@ -1,4 +1,4 @@
-import { Lexer, Marked, type Token as MarkedToken } from "marked";
+import { Lexer, Marked, type MarkedToken, type Token } from "marked";
 import { decodeHTMLStrict } from "entities/decode";
 
 type TagName = "b" | "i" | "s" | "code" | "pre" | "a";
@@ -69,7 +69,7 @@ function sourceOf(token: MarkedToken): string {
   return "";
 }
 
-function childrenOf(token: MarkedToken): readonly MarkedToken[] | undefined {
+function childrenOf(token: MarkedToken): readonly Token[] | undefined {
   if ("tokens" in token && Array.isArray(token.tokens)) return token.tokens;
   return undefined;
 }
@@ -127,8 +127,8 @@ function renderInlineToken(token: MarkedToken, tags: Tags, target: Atom[]): void
   }
 }
 
-function renderInlineTokens(tokens: readonly MarkedToken[], tags: Tags, target: Atom[]): void {
-  for (const token of tokens) renderInlineToken(token, tags, target);
+function renderInlineTokens(tokens: readonly Token[], tags: Tags, target: Atom[]): void {
+  for (const token of tokens) renderInlineToken(token as MarkedToken, tags, target);
 }
 
 
@@ -200,7 +200,7 @@ function appendBlock(target: Atom[], block: readonly Atom[]): void {
 function renderListItem(item: ListItemToken, tags: Tags, depth: number, prefix: string): Atom[] {
   const output: Atom[] = [];
   addText(output, `${"  ".repeat(depth)}${prefix}`, tags);
-  const children = item.tokens;
+  const children = item.tokens as readonly MarkedToken[];
   let hasContent = false;
   for (const child of children) {
     if (child.type === "text" || child.type === "paragraph") {
@@ -310,9 +310,9 @@ function renderBlockToken(token: MarkedToken, tags: Tags): Atom[] {
   }
 }
 
-function renderBlocks(tokens: readonly MarkedToken[], tags: Tags): Atom[] {
+function renderBlocks(tokens: readonly Token[], tags: Tags): Atom[] {
   const output: Atom[] = [];
-  for (const token of tokens) appendBlock(output, renderBlockToken(token, tags));
+  for (const token of tokens) appendBlock(output, renderBlockToken(token as MarkedToken, tags));
   return output;
 }
 

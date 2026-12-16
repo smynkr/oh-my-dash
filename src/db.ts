@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, basename, join } from "node:path";
@@ -19,7 +19,7 @@ const recommendationQuote = (text: string) => { const found = extractRecommendat
 
 type Row = Record<string, unknown>;
 const hash = (text: string) => createHash("sha1").update(text).digest("hex");
-const value = (v: unknown) => v === undefined ? null : v;
+const value = <T>(v: T | undefined): T | null => v === undefined ? null : v;
 const n = (v: unknown) => Number(v ?? 0);
 const s = (v: unknown) => v == null ? undefined : String(v);
 const bool = (v: unknown) => !!n(v);
@@ -598,7 +598,7 @@ export class DashDB {
       codex_control_status=CASE WHEN codex_action IS NULL THEN codex_control_status ELSE ? END,
       codex_control_reason=CASE WHEN codex_action IS NULL THEN codex_control_reason ELSE ? END
       WHERE id=? AND state IN ('queued','leased') AND (?=1 OR committed_at IS NULL)`)
-      .run(state,now,value(cancelReason),value(controlStatus),value(controlReason),row.id,allowCommitted ? 1 : 0).changes === 1;
+      .run(state,now,value(cancelReason),value(controlStatus),value(controlReason),row.id as number,allowCommitted ? 1 : 0).changes === 1;
     this.auditOutcome(n(row.id), state === "cancelled" ? `cancelled:${cancelReason ?? "cancelled"}` : state, now);
     const reply = this.reply({ ...row, state, text:"", lease_until:null, done_at:now, cancel_reason:cancelReason,
       codex_control_status:controlStatus, codex_control_reason:controlReason })!;
@@ -912,7 +912,7 @@ export class DashDB {
     const parsed: CancelReplyFilters = typeof filters === "string" || filters === null
       ? { ...(filters ? { key:filters } : {}), reason:"owner_cancelled" } : filters;
     return this.sqlite.transaction(() => {
-      const clauses = ["state IN ('queued','leased')","committed_at IS NULL"], args: unknown[] = [];
+      const clauses = ["state IN ('queued','leased')","committed_at IS NULL"], args: SQLQueryBindings[] = [];
       if (parsed.key !== undefined) { clauses.push("session_key=?"); args.push(parsed.key); }
       if (parsed.source !== undefined) { clauses.push("source=?"); args.push(parsed.source); }
       if (parsed.id !== undefined) { clauses.push("id=?"); args.push(parsed.id); }
@@ -926,7 +926,7 @@ export class DashDB {
       return rows.map(row => {
         if (bool(row.lease_commit) && row.committed_at == null) {
           this.sqlite.query(`UPDATE replies SET state='queued',lease_until=NULL,done_at=NULL,lease_commit=NULL
-            WHERE id=? AND state='leased' AND committed_at IS NULL`).run(row.id);
+            WHERE id=? AND state='leased' AND committed_at IS NULL`).run(row.id as number);
           return this.reply({ ...row,state:"queued",lease_until:null,done_at:null,lease_commit:null })!;
         }
         if (row.codex_action != null && bool(row.lease_commit) && row.committed_at != null) {
@@ -1167,7 +1167,7 @@ export class DashDB {
     };
   }
   getQuestionInvocation(id: string, key?: string, toolUseId?: string): QuestionInvocation | undefined {
-    const clauses = ["question_id=?"], args: unknown[] = [id];
+    const clauses = ["question_id=?"], args: SQLQueryBindings[] = [id];
     if (key !== undefined) { clauses.push("session_key=?"); args.push(key); }
     if (toolUseId !== undefined) { clauses.push("tool_use_id=?"); args.push(toolUseId); }
     return this.questionInvocation(this.sqlite.query(`SELECT * FROM question_invocations WHERE ${clauses.join(" AND ")}`).get(...args) as Row | null);
@@ -1489,7 +1489,7 @@ export class DashDB {
     return this.sqlite.transaction(() => this.readPositionInTransaction(key))();
   }
   markResponseSeen(key: string, id: number, ts: number): ResponseSeenResult {
-    return this.sqlite.transaction(() => {
+    return this.sqlite.transaction((): ResponseSeenResult => {
       const updated = this.sqlite.query("UPDATE responses SET seen=1 WHERE id=? AND session_key=? AND ts=? AND seen=0")
         .run(id, key, ts).changes;
       if (!updated) {
@@ -1787,7 +1787,7 @@ export class DashDB {
       AND COALESCE(omp_seen_at,last_hook_event_ts,0)<? RETURNING key`).all(now, now - 120_000) as Row[];
     return expired.map(row => this.getSession(String(row.key))!);
   }
-  markLiveness(harness: Harness, observed: LivenessRecord[], host: string, now = Date.now(), pidAlive: (pid: number) => boolean = (pid) => {
+  markLiveness(harness: Harness, observed: (Partial<LivenessRecord> & { sessionId: string })[], host: string, now = Date.now(), pidAlive: (pid: number) => boolean = (pid) => {
     try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
   }, missingPidDead = false): SessionDTO[] {
     const changed: SessionDTO[] = [];

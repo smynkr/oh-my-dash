@@ -93,7 +93,7 @@ describe("judge runner", () => {
   test("usage-limit line retries exactly once with gpt-reserve in a fresh directory", async () => {
     mode("usage-once");
     let fallbacks = 0;
-    expect(await make().judge("p", SCHEMA, { onFallback: () => { fallbacks++; } })).toEqual({ choice: "B" });
+    expect(await make().judge<{ choice: string }>("p", SCHEMA, { onFallback: () => { fallbacks++; } })).toEqual({ choice: "B" });
     expect(fallbacks).toBe(1);
     const cs = calls();
     expect(cs.map(c => c.model).sort()).toEqual(["gpt-6-luna", "gpt-reserve"]);
@@ -126,7 +126,7 @@ describe("judge runner", () => {
 
   test("a usage line with exit 0 still parses the output", async () => {
     mode("usage-ok");
-    expect(await make().judge("p", SCHEMA)).toEqual({ choice: "B" });
+    expect(await make().judge<{ choice: string }>("p", SCHEMA)).toEqual({ choice: "B" });
     expect(calls()).toHaveLength(1);
   });
 

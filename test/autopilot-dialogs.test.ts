@@ -113,7 +113,8 @@ function fixture(options: {
   };
 }
 
-const enabledGate = (): AutopilotDialogGate => parseAutopilotDialogGate(env);
+type EnabledDialogGate = Extract<AutopilotDialogGate, { enabled: true }>;
+const enabledGate = (): EnabledDialogGate => parseAutopilotDialogGate(env) as EnabledDialogGate;
 
 describe("autopilot Claude dialog gate", () => {
   test("fails closed for missing flags, attestations, and malformed bounds", () => {

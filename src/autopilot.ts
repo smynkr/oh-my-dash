@@ -61,7 +61,7 @@ type DecisionContext = {
   goalPolicyRevision: number;
   session: SessionDTO;
 };
-export type AutopilotActionResult = { ok: true; decision: AutopilotDecision } | { ok: false; reason: string; decision?: AutopilotDecision };
+export type AutopilotActionResult = { ok: true; decision: AutopilotDecision } | { ok: false; reason?: string; decision?: AutopilotDecision };
 export type AutopilotMetrics = {
   turnsByTemplate: Record<AutopilotTemplate, number>;
   escalationsByReason: Record<string, number>;

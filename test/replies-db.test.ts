@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DashDB } from "../src/db.ts";
 import { AutopilotStore } from "../src/autopilot-store.ts";
-import { SEED_PROJECT_RULES } from "../src/projects.ts";
+import { SEED_PROJECT_RULES, type ProjectRule } from "../src/projects.ts";
 import { createAudit } from "../src/audit.ts";
 import type { NormalizedEvent } from "../src/normalize.ts";
 
@@ -170,7 +170,11 @@ test("expired committed Codex controls keep an unknown receipt instead of claimi
     expect(db.getReplies(key)[0]).toMatchObject({
       state:"expired",codexControlStatus:"unknown",codexControlReason:"ack_timeout",committed:true,
     });
-    expect(db.ackCodexControl(reply.id,"waiter-expiry","accepted",undefined,60_005)).toBeUndefined();
+    // A late acknowledgement must not turn the expired control into an accepted one.
+    expect(db.ackCodexControl(reply.id,"accepted",undefined,60_005)).toBeUndefined();
+    expect(db.getReply(reply.id)).toMatchObject({
+      state:"expired",codexControlStatus:"unknown",codexControlReason:"ack_timeout",
+    });
   } finally { db.close(); }
 });
 test("a timed-out committed Codex control stores an expired unknown receipt", () => {
@@ -400,7 +404,7 @@ test("fresh topic databases seed requested defaults without replacing stored rul
   const custom = [{ pattern: "^/custom/([^/]+)", project: "$1" }];
   let db = new DashDB(path, { topicsEnabled: true });
   try {
-    expect(db.getProjectRules()).toEqual({ rules: SEED_PROJECT_RULES, errors: [] });
+    expect(db.getProjectRules()).toEqual({ rules: SEED_PROJECT_RULES as ProjectRule[], errors: [] });
     db.applyEvent(event("seed", "/Volumes/ExampleData/tmp/example-123/task"));
     expect(db.getSession("synthetic-host|claude|seed")?.project).toBe("example");
     db.setSetting("projects.rules", JSON.stringify(custom));

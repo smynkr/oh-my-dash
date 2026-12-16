@@ -27,7 +27,7 @@ type Pi = {
   sendUserMessage?: (content: string, options?: { deliverAs?: "steer" | "followUp" }) => void;
 };
 
-export function resolveHost(env: { DASH_HOST?: string }, hostnameFn: () => string = hostname): string {
+export function resolveHost(env: { DASH_HOST?: string; [key: string]: string | undefined }, hostnameFn: () => string = hostname): string {
   const override = env.DASH_HOST;
   if (typeof override === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(override)) return override;
   return hostnameFn().split(".")[0] || "localhost";

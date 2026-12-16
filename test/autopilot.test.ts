@@ -5,7 +5,7 @@ import { AUTOPILOT_MAX_TTL_MS, AUTOPILOT_RETENTION_MS, AutopilotStore } from "..
 import { AUTOPILOT_VERDICT_SCHEMA, type AutopilotVerdict } from "../src/autopilot-policy.ts";
 import { autopilotTemplateText, createAutopilot, type AutopilotController, type AutopilotTimerHandle, type AutopilotTimers, type CreateAutopilotOptions } from "../src/autopilot.ts";
 import { JudgeError, type Judge, type JudgeOptions } from "../src/judge.ts";
-import { createReplies } from "../src/replies.ts";
+import { createReplies, type SubmitResult } from "../src/replies.ts";
 
 const ENV_KEYS = ["DASH_AUTOPILOT", "DASH_REPLIES", "DASH_AUTOPILOT_GRACE_S", "DASH_AUTOPILOT_CONCURRENCY"] as const;
 const previousEnv = new Map<string, string | undefined>();
@@ -745,9 +745,9 @@ describe("autopilot scheduler", () => {
     const first = sent("owner-override-near");
     const second = sent("owner-override-late");
     f.clock.now = first.sentAt + 300_000;
-    expect(f.replies.submit({key:first.key,text:"Owner correction",source:"web",actor:"web:loopback"}).ok).toBe(true);
+    expect((f.replies.submit({key:first.key,text:"Owner correction",source:"web",actor:"web:loopback"}) as SubmitResult & { ok?: true }).ok).toBe(true);
     f.clock.now = second.sentAt + 300_001;
-    expect(f.replies.submit({key:second.key,text:"Late owner reply",source:"web",actor:"web:loopback"}).ok).toBe(true);
+    expect((f.replies.submit({key:second.key,text:"Late owner reply",source:"web",actor:"web:loopback"}) as SubmitResult & { ok?: true }).ok).toBe(true);
     process.env.DASH_AUTOPILOT = "0";
     const controller = f.makeController(makeJudge(() => continueVerdict).judge);
     expect(controller.metrics().ownerOverridesWithinFiveMinutes).toBe(1);

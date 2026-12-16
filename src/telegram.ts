@@ -909,7 +909,7 @@ export function createTelegram(opts: TelegramOptions) {
     return false;
   };
 
-  const replyOutcome = (item: Reply, outcome: Outcome, dto?: SessionDTO, ttlMin = 15) => {
+  const replyOutcome = (item: Reply, outcome: Outcome, dto?: SessionDTO | null, ttlMin = 15) => {
     const card = db.cardForReply(item.id);
     if (card) cardStatus(card, undefined, outcome);
     const current = db.getReply(item.id);

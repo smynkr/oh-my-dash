@@ -719,7 +719,7 @@ test("loopback API writes accept only exact local origins and grant no preflight
   const post = (origin: string | undefined, extra: Record<string, string> = {}) => fetch(endpoint, {
     method: "POST", headers: { "Content-Type": "application/json", ...(origin === undefined ? {} : { Origin: origin }), ...extra },
   });
-  for (const origin of [undefined, "null", "not a URL", "http://foreign.example", `https://dash.tailnet.test`, `http://127.0.0.1:${port + 1}`]) {
+  for (const origin of [undefined, "null", "not a URL", "http://foreign.example", `https://dash.tailnet.test`, `http://127.0.0.1:${port! + 1}`]) {
     const response = await post(origin);
     expect(response.status).toBe(403);
     expect(await response.text()).toBe('{"error":"forbidden"}');
@@ -782,12 +782,12 @@ test("tailnet port is validated from env and option; blank disables and options 
   app.close();
   process.env.DASH_TAILNET_PORT = "";
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const expectedPort = probe.port;
+  const expectedPort = probe.port!;
   probe.stop(true);
   process.env.DASH_TAILNET_PORT = `  ${expectedPort}  `;
   app = createDashServer({ port: 0, dataPath: ":memory:", backfill: false, liveness: false });
   expect(app.tailnetServer?.port).toBe(expectedPort);
-  expect((await (await fetch(`http://127.0.0.1:${app.server.port}/healthz`)).json()).tailnetPort).toBe(expectedPort);
+  expect((await (await fetch(`http://127.0.0.1:${app.server.port}/healthz`)).json() as { tailnetPort: number }).tailnetPort).toBe(expectedPort);
 
   app.close();
   for (const tailnetPort of [-1, 65536, Number.NaN]) {
@@ -1334,7 +1334,7 @@ describe("session identity", () => {
     const before = app.db.getSession(key)!;
     const saved = await projectPost(identityPath, { displayName: "Pricing review", accountAlias: "work-main" });
     expect(saved.status).toBe(200);
-    expect((await saved.json()).session).toMatchObject({
+    expect((await saved.json() as { session: Record<string, unknown> }).session).toMatchObject({
       key, host: "synthetic-host", harness: "claude", sessionId, displayName: "Pricing review",
       accountAlias: "work-main", reportedAccountAlias: "claude-work", lastActivity: before.lastActivity, turnSeq: before.turnSeq,
     });
