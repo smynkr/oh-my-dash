@@ -29,7 +29,9 @@ export interface SnapshotOptions {
   report: (area: string, error: unknown) => void;
 }
 
-export function createSnapshotter({ sqlite, dbPath, now, hours, keep, report }: SnapshotOptions) {
+export function createSnapshotter({ sqlite, dbPath, now, hours, keep, report: reporter }: SnapshotOptions) {
+  // A reporter that throws must not turn a reported failure into a thrown one.
+  const report = (area: string, error: unknown) => { try { reporter(area, error); } catch {} };
   const file = dbPath && dbPath !== ":memory:" ? resolve(dbPath) : "";
   const enabled = file !== "" && hours > 0;
   const dir = file ? join(dirname(file), "snapshots") : "";
@@ -96,9 +98,16 @@ export function createSnapshotter({ sqlite, dbPath, now, hours, keep, report }: 
     }
     if (failure !== undefined) throw failure;
   };
-  // Temporary files this feature left behind (for example after a crash) go once they are an hour old.
+  // Temporary files this feature left behind (for example after a crash) go once their stamp is more than an hour
+  // from now, in either direction: one stamped in the future was left while the clock was wrong.
+  // One that cannot be deleted does not stop the others.
   const sweepTemp = (at: number) => {
-    for (const name of entries()) if (TEMP.test(name) && at - stampOf(name) > STALE_TEMP_MS) rmSync(join(dir, name), { force: true });
+    let failure: unknown;
+    for (const name of entries()) {
+      if (!TEMP.test(name) || !(Math.abs(at - stampOf(name)) > STALE_TEMP_MS)) continue;
+      try { rmSync(join(dir, name), { force: true }); } catch (error) { failure ??= error; }
+    }
+    if (failure !== undefined) throw failure;
   };
   // Light maintenance on the same occasion. Each statement is guarded on its own.
   const maintain = () => {
@@ -118,7 +127,7 @@ export function createSnapshotter({ sqlite, dbPath, now, hours, keep, report }: 
     if (at < nextDue) return;
     let written = "";
     try { written = write(at); nextDue = fromStamp(toStamp(at)) + hours * HOUR; }
-    catch (error) { report("snapshot", error); nextDue = at + RETRY_MS; }
+    catch (error) { nextDue = at + RETRY_MS; report("snapshot", error); }
     if (written) try { retain(written); } catch (error) { report("snapshot", error); }
     try { sweepTemp(at); } catch (error) { report("snapshot", error); }
     maintain();
