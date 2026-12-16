@@ -179,15 +179,31 @@ In the dashboard, **Edit identity** saves a session name and an account alias. O
 
 ## Health, backfill and retention
 
-`GET /healthz` reports collector state. Its fields include `ok`, `sessions` (count), `rejected` (ingest requests refused), `uptimeSec`, `tailnetPort` (or `null`), `remoteHosts` (seconds since each remote liveness push was accepted, keyed by host label), `telegram`, `ideas.open` (present when replies are enabled) and `replies` (broker status, queue counts and live waiters per harness).
+`GET /healthz` reports collector state. Its fields include `ok`, `sessions` (count), `rejected` (ingest requests refused), `malformed` (ingest posts that could not be read as an event), `ingestFailed` (well-formed posts the database could not store), `errors`, `uptimeSec`, `tailnetPort` (or `null`), `remoteHosts` (seconds since each remote liveness push was accepted, keyed by host label), `telegram`, `ideas.open` (present when replies are enabled) and `replies` (broker status, queue counts and live waiters per harness).
 
 ```sh
 curl -fsS http://127.0.0.1:4777/healthz
 ```
 
+`errors` counts the failures the collector has caught since it started. Each key is `area:ErrorName:code`, for example `ingest store:SQLiteError:SQLITE_BUSY` or `claude liveness:Error:SIGTERM` (a probe killed on timeout), with a `count` and `lastAgoSec`. Error messages are never included, because they can carry paths or session text. The log gets one line for the first occurrence of a key and one more each time its count doubles. A steadily rising count means that part of the collector is failing on every attempt.
+
+When the database cannot store an event (it is locked by another process, the disk is full, or it reports an I/O error), an event post to `/ingest/claude`, `/ingest/agy`, `/ingest/omp` or `/ingest/codex` returns `503` with `{ "error": "unavailable" }` and `ingestFailed` goes up. The Codex adapter keeps such an event and sends it again; the hook senders do not retry, so that event is lost and the session catches up on its next event. Liveness posts are always acknowledged, because they are sent again on their own schedule. If the database cannot be read, `/healthz` itself returns `503` with `ok: false` and the counters above.
+
 At startup, and on `POST /api/backfill`, the collector reads bounded tails of recent Claude Code and OMP transcripts within `DASH_BACKFILL_HOURS` and marks the imported responses as seen. Local liveness polls `claude agents --json` every 15 seconds. Remote clients push liveness on their own schedules, as described under [Optional Tailscale access](#optional-tailscale-access).
 
-**OMP terminals:** Each interactive session sends a heartbeat every 30 seconds, even with replies disabled. After more than two minutes without a heartbeat, live event, local presence or accepted reply poll for that session, the next liveness check hides it from Console and Feed. Choose **Show ended** to see it labeled **Stale**. Its output, unread state and last activity are retained. Reconnecting restores the session; a clean shutdown stays ended. A reporting machine does not keep its other sessions alive. Restart existing OMP terminals after updating the extension to enable heartbeats.
+**OMP terminals:** Each interactive session sends a heartbeat every 30 seconds, even with replies disabled. After more than two minutes without a heartbeat, live event, local presence or accepted reply poll for that session, the next liveness check hides it from Console and Feed. Choose **Show ended** to see it labeled **Stale**. Its output, unread state and last activity are retained. Reconnecting restores the session; a clean shutdown stays ended. A reporting machine does not keep its other sessions alive.
+
+The heartbeat and the reply poller belong to the terminal, not to the session it started with. After `/new`, `/resume`, a fork or a branch they move to the session the terminal is on now. The session it left is ended at once and returns when it is resumed; a reply still queued for it is cancelled rather than delivered into the new session. A reply the terminal had already claimed for the old session but not yet sent is reported back to the hub as not sent: it shows as cancelled instead of delivered, and a new message returns to Ideas. If the hub cannot be reached at that moment, or is older than the extension, that reply can still be recorded as delivered once its claim times out.
+
+Each heartbeat also says whether the agent loop is running, when that is known. The hub uses this only to repair a status that a missing event left behind:
+
+- A session shown as **Your turn** becomes **Working** when its terminal reports busy more than 20 seconds after the last event.
+- A session shown as **Working** becomes **Your turn** after two idle heartbeats in a row with no event for more than a minute. This covers a turn that was interrupted or ended without text.
+- A pending question or approval is never changed this way. No idle report is sent while a retry, compaction or background job is still due to continue the run.
+
+A line that starts with `/`, `!` or `$`, typed into an idle session, is recorded as a prompt only if it starts a turn within 10 seconds. Commands such as `/resume` or `/model` therefore no longer leave the session shown as working.
+
+A hub older than the extension ignores the busy or idle report and still accepts the heartbeat. Restart existing OMP terminals after updating the extension.
 
 Retention:
 
@@ -249,6 +265,8 @@ export DASH_CODEX_IDENTITIES='[{"accountAlias":"work","codeHome":"/absolute/path
 
 The source runner reads Codex profile and login state locally. It does not send the configured `codeHome` path or credentials as profile settings; normal thread metadata, including a thread's working-directory path when present, is forwarded to the hub. Account aliases are display labels, not authenticated identities.
 
+The runner logs to stderr with the prefix `[dash-codex]`. Each distinct problem prints once for the life of the process as `area: code`, for example `codex thread list: rpc_-32603` (one profile's thread list failed; its other threads keep syncing and no thread is removed until a complete list arrives), `codex thread list: page_cap` (a profile has more threads than the runner reads in one pass, 10,000 for each of the active and archived lists; the threads it read keep syncing and none is removed), `codex ingest: queue_overflow` (the hub was unreachable long enough that the oldest unsent events were dropped), `codex control: poll_transport_error` (the reply poll could not reach the hub; it retries with a wait that doubles up to 30 seconds) and `codex app-server: exit_<code>_<signal>` (the local app-server stopped; the runner restarts it with a wait that doubles up to 30 seconds and resets only after a restarted app-server completes its first sync). Because each of these prints only once, the runner also prints `health: {...}` once a minute while any profile is not `ready`, has failing syncs (`syncFailures`, with `lastSyncOkAgoMs` since the last complete sync) or events were dropped since the previous line (`forwardEvictions` is the running total), and a single `health: ok` when it has recovered. The lines carry profile aliases, states and counts only.
+
 #### Codex control matrix
 
 | Action | Availability |
@@ -280,6 +298,8 @@ Set `DASH_TELEGRAM=1` in the collector plist and reload it. Open the loopback pa
 Set `DASH_REPLIES=1` separately to allow replies. Re-run the Claude installer without `--no-reply` and reinstall the OMP extension if you want their reply loops; restart already-running OMP sessions. Telegram commands include `/status`, `/r N text`, `/to name text`, `/idea text`, `/ideas`, `/cancel`, `/mode input|turns|off`, `/mute`, and `/help`. `/mode input` alerts only for sessions that need input (the default), `turns` also alerts when a turn finishes, and `off` stops alerts. An individual alert can be answered by replying to that alert. For multiple decisions, the Telegram card offers option buttons and **Send picks**; ⭐ marks a recommended option when identified. Telegram does not provide a generic recommendation-authorization button; use the dashboard's **Authorize recommendation** instead, as described under [Decision cards](#decision-cards).
 
 Telegram alerts lead with a bold status and session title, followed by host and harness context and a **Question**, **Response** or **Details** section. Markdown is converted to Telegram HTML and tables become labelled rows. Long text is split into numbered parts, each replyable and each within Telegram's message limit. A burst of three or more alerts becomes a count-first digest. A needs-input alert is edited to **Answered** after the session resumes following an answer in the console, and a session that ends is labelled **Session ended**. Pending edits survive collector restarts within the seven-day alert history.
+
+`telegram` in `/healthz` counts messages as `sent`, `dropped` or `ambiguous`. A send that fails with a temporary error is retried up to three times. A question card that failed to send is retried each minute while its question is pending, up to 10 attempts. A new event from its session also sends it again, before or after that limit. Pages of a long question that already reached the chat are not sent again on a retry. A card waiting for a retry is not counted as dropped; a failed attempt with no retry scheduled is. A send is `ambiguous` when Telegram answers 200 with a body that cannot be read, or with a body that is not a Telegram response: the message may already be in the chat, so the hub does not send it again, to its topic or to General, and does not count it as dropped. Check the chat before assuming it was lost. A question card that ends this way is not sent again while the hub keeps running, whether by the sweep or by a new session event; if it is not in the chat, answer it in the terminal or the console. `telegram.state` stays `error` after a failed poll until the next poll succeeds.
 
 To roll back Telegram or replies, clear the corresponding `DASH_TELEGRAM` or `DASH_REPLIES` string in the plist and reload. Unpair in the local dashboard if desired. Removing the Keychain item or revoking the bot is optional and separate from disabling the collector integration.
 

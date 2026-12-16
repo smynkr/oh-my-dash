@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createCodexAdapter, codexIdentitiesFromEnv, type CodexAdapter, type CodexAdapterOptions, type CodexIdentityConfig } from "../src/codex.ts";
+import { createCodexAdapter, codexHealthLine, codexIdentitiesFromEnv, type CodexAdapter, type CodexAdapterOptions, type CodexIdentityConfig } from "../src/codex.ts";
 import { DashDB } from "../src/db.ts";
 import type { LivenessRecord } from "../src/liveness.ts";
 import type { NormalizedEvent } from "../src/normalize.ts";
@@ -52,6 +52,7 @@ type FakeServerConfig = {
   failAfterInitialSync?: string[];
   crashFirstLaunch?: boolean;
   crashDelayMs?: number;
+  endlessArchivedPages?: boolean;
 };
 
 class ChangeSignal {
@@ -238,6 +239,32 @@ function readRpc(home: string): RpcRecord[] {
   return readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as RpcRecord);
 }
 
+// Polls with a bounded deadline for state that changes without a child-output or event notification.
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > expiresAt) throw new Error("condition was not met before the deadline");
+    await new Promise<void>(resolvePromise => setTimeout(resolvePromise, 20));
+  }
+}
+
+// Rewrites selected thread/list requests to an unknown method so the fixture rejects only that archived flag.
+function failingListSpawn(failArchived: Set<boolean>): NonNullable<CodexAdapterOptions["spawnImpl"]> {
+  return ((command: string, args: readonly string[], spawnOptions?: SpawnOptions) => {
+    const child = spawn(command, args, spawnOptions ?? {});
+    const write = child.stdin!.write.bind(child.stdin!) as (chunk: unknown, ...rest: unknown[]) => boolean;
+    (child.stdin as unknown as { write: typeof write }).write = (chunk: unknown, ...rest: unknown[]) => {
+      if (typeof chunk === "string") {
+        const message = JSON.parse(chunk) as RpcRecord;
+        if (message.method === "thread/list" && failArchived.has(message.params?.archived === true))
+          chunk = `${JSON.stringify({ ...message, method: "thread/list/rejected" })}\n`;
+      }
+      return write(chunk, ...rest);
+    };
+    return child;
+  }) as NonNullable<CodexAdapterOptions["spawnImpl"]>;
+}
+
 function launchCount(home: string): number {
   const path = join(home, "fake-app-server-launches");
   return existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
@@ -277,9 +304,10 @@ function startAdapter(options: {
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
   spawnImpl?: NonNullable<CodexAdapterOptions["spawnImpl"]>;
-}): { adapter: CodexAdapter; events: NormalizedEvent[]; liveness: LivenessRecord[][] } {
+}): { adapter: CodexAdapter; events: NormalizedEvent[]; liveness: LivenessRecord[][]; errors: string[] } {
   const events: NormalizedEvent[] = [];
   const liveness: LivenessRecord[][] = [];
+  const errors: string[] = [];
   const spawnImpl = ((command: string, args: readonly string[], spawnOptions?: SpawnOptions) => {
     const childOptions: SpawnOptions = {
       ...spawnOptions,
@@ -308,10 +336,11 @@ function startAdapter(options: {
     restartDelayMs: options.restartDelayMs ?? 50,
     onEvent: event => { events.push(event); changes.notify(); },
     onLiveness: records => { liveness.push(records); changes.notify(); },
+    onError: (area, code) => { errors.push(`${area}: ${code}`); changes.notify(); },
   });
   activeAdapter = adapter;
   adapter.start();
-  return { adapter, events, liveness };
+  return { adapter, events, liveness, errors };
 }
 test("Codex identity configuration requires explicit homes and canonicalizes aliases", () => {
   const home = makeHome("canonical-home");
@@ -333,6 +362,22 @@ test("Codex identity configuration requires explicit homes and canonicalizes ali
 
 
 describe("Codex app-server adapter", () => {
+  test("the runner's health line names only unhealthy profiles and newly dropped events", () => {
+    const ready = { accountAlias:"a", state:"ready" as const, loaded:1, version:"0.160.0", syncFailures:0, lastSyncOkAgoMs:5 };
+    expect(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready] })).toBeNull();
+    expect(codexHealthLine({ enabled:true, forwardEvictions:3, identities:[ready] }, 3)).toBeNull();
+    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:4, identities:[ready] }, 3)!)).toEqual({ forwardEvictions:4, identities:[] });
+    const failing = { ...ready, accountAlias:"b", syncFailures:2, lastSyncOkAgoMs:90_000 };
+    const offline = { ...ready, accountAlias:null, state:"offline" as const, lastSyncOkAgoMs:null };
+    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready, failing, offline] })!)).toEqual({
+      forwardEvictions:0,
+      identities:[
+        { accountAlias:"b", state:"ready", syncFailures:2, lastSyncOkAgoMs:90_000 },
+        { accountAlias:null, state:"offline", syncFailures:0, lastSyncOkAgoMs:null },
+      ],
+    });
+  });
+
   test("discovers and identity-maps app-server threads while ingesting prompts, output, and liveness", async () => {
     const alphaHome = makeHome("alpha-home");
     const betaHome = makeHome("beta-home");
@@ -1275,18 +1320,18 @@ describe("Codex app-server adapter", () => {
       const stdin = new PassThrough(), stdout = new PassThrough();
       let child: EventEmitter & {
         stdin: PassThrough; stdout: PassThrough; stderr: null; pid: number;
-        exitCode: number | null; signalCode: null; kill: () => boolean;
+        exitCode: number | null; signalCode: string | null; kill: () => boolean;
       };
       let exitScheduled = false;
       child = Object.assign(new EventEmitter(), {
-        stdin, stdout, stderr:null, pid:1, exitCode:null as number | null, signalCode:null,
+        stdin, stdout, stderr:null, pid:1, exitCode:null as number | null, signalCode:null as string | null,
         kill: () => {
           if (!exitScheduled) {
             exitScheduled = true;
             setImmediate(() => {
-              child.exitCode = 0;
+              child.signalCode = "SIGTERM";
               stdin.end(); stdout.end();
-              child.emit("exit",0,null);
+              child.emit("exit",null,"SIGTERM");
             });
           }
           return true;
@@ -1322,7 +1367,7 @@ describe("Codex app-server adapter", () => {
       });
       return child as unknown as ChildProcess;
     }) as NonNullable<CodexAdapterOptions["spawnImpl"]>;
-    const { adapter } = startAdapter({
+    const { adapter, errors } = startAdapter({
       identities:[{accountAlias:"StdinError",codeHome:home}],
       fixture:{profiles:{}},
       hub,
@@ -1338,6 +1383,10 @@ describe("Codex app-server adapter", () => {
       outcome:"unknown",reason:"request_interrupted",
     });
     expect(methods.filter(method => method === "turn/start")).toHaveLength(1);
+    // The stdin failure is the reported cause, not the stop signal the adapter sent because of it.
+    await waitUntil(() => errors.includes("codex app-server: exited"));
+    expect(errors).toContain("codex app-server: EPIPE");
+    expect(errors.some(error => error.includes("SIGTERM"))).toBe(false);
   }, 10_000);
 
   test("control poller survives commit transport failure without replaying a possibly committed action", async () => {
@@ -1421,6 +1470,193 @@ describe("Codex app-server adapter", () => {
     expect(readRpc(home).some(request => request.method === "thread/turns/list")).toBe(true);
   }, 10_000);
 
+
+  test("a failed thread/list page keeps the rest of the tick running and shows in health", async () => {
+    const home = makeHome("partial-list-home");
+    const threadId = "partial_list_thread";
+    const failArchived = new Set<boolean>([true]);
+    const { adapter, events, liveness } = startAdapter({
+      identities: [{ accountAlias:"PartialList",codeHome:home }],
+      fixture: {
+        profiles: { [basename(home)]: { threadId,title:"Partial list",turns:[completedTurn("partial_turn","partial prompt","partial output")] } },
+        loadedThreads: [threadId],
+      },
+      pollIntervalMs: 100,
+      spawnImpl: failingListSpawn(failArchived),
+    });
+    await adapter.waitForReady(5_000);
+    const session = sessionIdFor("PartialList", threadId);
+    await waitFor(() => events.some(event => event.kind === "response" && event.sessionId === session) &&
+      liveness.some(records => records.some(record => record.sessionId === session)));
+    await waitFor(() => (adapter.health().identities[0]?.syncFailures ?? 0) >= 2);
+    expect(adapter.health().identities[0]?.state).toBe("ready");
+    expect(adapter.health().identities[0]?.lastSyncOkAgoMs).toBeNull();
+
+    // An incomplete list is not evidence that a known thread is gone.
+    const livenessBefore = liveness.length;
+    failArchived.add(false);
+    const failuresBefore = adapter.health().identities[0]!.syncFailures;
+    await waitFor(() => adapter.health().identities[0]!.syncFailures >= failuresBefore + 2);
+    expect(liveness.slice(livenessBefore).every(records => records.some(record => record.sessionId === session))).toBe(true);
+    expect(launchCount(home)).toBe(1);
+
+    failArchived.clear();
+    await waitFor(() => adapter.health().identities[0]?.syncFailures === 0);
+    expect(adapter.health().identities[0]?.lastSyncOkAgoMs).toBeGreaterThanOrEqual(0);
+    expect(liveness.at(-1)?.some(record => record.sessionId === session)).toBe(true);
+  }, 10_000);
+
+  test("a thread list cut off at the page cap is reported and never counts as complete", async () => {
+    const home = makeHome("capped-list-home");
+    const threadId = "capped_list_thread";
+    const { adapter, liveness, errors } = startAdapter({
+      identities: [{ accountAlias:"CappedList",codeHome:home }],
+      fixture: {
+        profiles: { [basename(home)]: { threadId,title:"Capped list",turns:[completedTurn("capped_turn","capped prompt","capped output")] } },
+        loadedThreads: [threadId],
+        endlessArchivedPages: true,
+      },
+      pollIntervalMs: 100,
+    });
+    await adapter.waitForReady(5_000);
+    const session = sessionIdFor("CappedList", threadId);
+    await waitFor(() => (adapter.health().identities[0]?.syncFailures ?? 0) >= 2 &&
+      liveness.some(records => records.some(record => record.sessionId === session)));
+    expect(errors).toContain("codex thread list: page_cap");
+    expect(adapter.health().identities[0]?.state).toBe("ready");
+    expect(adapter.health().identities[0]?.lastSyncOkAgoMs).toBeNull();
+    expect(liveness.at(-1)?.some(record => record.sessionId === session)).toBe(true);
+    expect(launchCount(home)).toBe(1);
+  }, 10_000);
+
+  test("reports and counts unsent events evicted from a full forwarding queue", async () => {
+    const home = makeHome("queue-overflow-home");
+    const threadIds = Array.from({ length: 400 }, (_, index) => `overflow_thread_${index}`);
+    const turns = [1, 2, 3, 4, 5].map(index => completedTurn(`overflow_turn_${index}`, `prompt ${index}`, `output ${index}`));
+    // Control waits park until aborted so 400 pollers do not spin; other hub posts succeed.
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/ingest/codex")) throw new TypeError("synthetic connection refused");
+      if (url.includes("/reply/wait/")) {
+        await new Promise<void>(resolvePromise => init?.signal?.addEventListener("abort", () => resolvePromise(), { once: true }));
+        throw new DOMException("aborted", "AbortError");
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter, events, errors } = startAdapter({
+      identities: [{ accountAlias:"Overflow",codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:threadIds[0]!,threadIds,turns } } },
+    });
+    await adapter.waitForReady(5_000);
+    await waitFor(() => events.length >= 2_400, 20_000);
+    expect(events.length).toBe(2_400);
+    expect(adapter.health().forwardEvictions).toBe(400);
+    expect(errors).toContain("codex ingest: queue_overflow");
+  }, 30_000);
+
+  test("restart backoff keeps growing while the child dies before its first sync", async () => {
+    const home = makeHome("early-exit-home");
+    const launches: number[] = [];
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"EarlyExit",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"early_exit_thread" } }, exitMethods: ["thread/loaded/list"] },
+      restartDelayMs: 50,
+      spawnImpl: (command, args, spawnOptions) => { launches.push(Date.now()); return spawn(command, args, spawnOptions ?? {}); },
+    });
+    await waitFor(() => launches.length >= 5, 8_000);
+    adapter.close();
+    const gaps = launches.slice(1, 5).map((at, index) => at - launches[index]!);
+    // Delays of 50, 100, 200 and 400 ms; a reset on every initialize would keep the gaps flat. Load can only lengthen a gap.
+    expect(gaps[3]!).toBeGreaterThanOrEqual(350);
+  }, 10_000);
+
+  test("a child that synced before crashing restarts after the base delay", async () => {
+    const home = makeHome("stable-crash-home");
+    const launches: number[] = [];
+    const exits: number[] = [];
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"StableCrash",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"stable_crash_thread" } }, crashFirstLaunch: true, crashDelayMs: 500 },
+      restartDelayMs: 50,
+      spawnImpl: (command, args, spawnOptions) => {
+        launches.push(Date.now());
+        const child = spawn(command, args, spawnOptions ?? {});
+        child.once("exit", () => exits.push(Date.now()));
+        return child;
+      },
+    });
+    await waitFor(() => launches.length >= 2 && adapter.health().identities[0]?.state === "ready", 8_000);
+    expect(launches[1]! - exits[0]!).toBeLessThan(1_000);
+  }, 10_000);
+
+  test("labels a thread/list timeout with its reason and method", async () => {
+    const home = makeHome("list-timeout-home");
+    const { adapter, errors } = startAdapter({
+      identities: [{ accountAlias:"ListTimeout",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"list_timeout_thread" } }, timeoutMethods: ["thread/list"] },
+      requestTimeoutMs: 100,
+    });
+    await adapter.waitForReady(5_000);
+    await waitFor(() => errors.length > 0);
+    expect(errors).toContain("codex thread list: request_timeout:thread/list");
+    expect(errors.some(error => error.includes("spawn_error"))).toBe(false);
+  }, 10_000);
+
+  test("labels a child exit with its exit code", async () => {
+    const home = makeHome("exit-label-home");
+    const { adapter, errors } = startAdapter({
+      identities: [{ accountAlias:"ExitLabel",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"exit_label_thread" } }, exitMethods: ["thread/loaded/list"] },
+    });
+    await waitFor(() => errors.some(error => error.startsWith("codex app-server: ")));
+    adapter.close();
+    expect(errors).toContain("codex app-server: exit_73_none");
+    expect(errors.some(error => error.includes("spawn_error"))).toBe(false);
+  }, 10_000);
+
+  test("control poll transport failures are reported and back off", async () => {
+    const home = makeHome("poll-backoff-home");
+    const attempts: number[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      if (String(input).includes("/reply/wait/")) { attempts.push(Date.now()); throw new TypeError("synthetic connection refused"); }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter, errors } = startAdapter({
+      identities: [{ accountAlias:"PollBackoff",codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:"poll_backoff_thread" } } },
+      retryDelayMs: 50,
+    });
+    // Track the timers the adapter leaves armed, to see that stopping it does not leave a backoff wait behind.
+    const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+    const armed = new Map<unknown, number>();
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const id = realSet(() => { armed.delete(id); fn(...args); }, ms);
+      armed.set(id, Number(ms));
+      return id;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: Parameters<typeof clearTimeout>[0]) => { armed.delete(id); realClear(id); }) as typeof clearTimeout;
+    try {
+      await adapter.waitForReady(5_000);
+      await waitFor(() => attempts.length >= 5, 8_000);
+      // The fifth failure is followed by an 800 ms wait.
+      await waitFor(() => [...armed.values()].includes(800));
+      adapter.close();
+      expect([...armed.values()]).not.toContain(800);
+    } finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
+    expect(errors).toContain("codex control: poll_transport_error");
+    const gaps = attempts.slice(1, 5).map((at, index) => at - attempts[index]!);
+    // Waits of 50, 100, 200 and 400 ms instead of a flat retry interval. Load can only lengthen a gap.
+    expect(gaps[3]!).toBeGreaterThanOrEqual(350);
+    expect(attempts.length).toBe(5);
+  }, 10_000);
 
   test("retries only the target receipt after a transient acknowledgement failure", async () => {
     const home = makeHome("ack-retry-home");

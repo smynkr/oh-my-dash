@@ -27,9 +27,10 @@ class FakeBot {
   now = () => Date.now();
   webhook = "";
   nextPollStatus: number | undefined;
-  nextSend: { status: number; body: unknown } | undefined;
-  sendSequence: { status: number; body: unknown }[] = [];
+  nextSend: { status: number; body: unknown; raw?: string } | undefined;
+  sendSequence: { status: number; body: unknown; raw?: string }[] = [];
   editSequence: { status: number; body: unknown }[] = [];
+  replyMarkupSequence: { status: number; body: unknown }[] = [];
   beforeEdit?: () => Promise<void>;
   beforeSend?: (body: Record<string, any>) => Promise<void>;
   nextCallbackAnswer: { status: number; body: unknown } | undefined;
@@ -65,7 +66,9 @@ class FakeBot {
         const response = this.sendSequence.shift() ?? this.nextSend;
         if (response) {
           if (response === this.nextSend) this.nextSend = undefined;
-          return Response.json(response.body, { status: response.status });
+          // A raw body lets a test send bytes that are not valid JSON.
+          return response.raw === undefined ? Response.json(response.body, { status: response.status })
+            : new Response(response.raw, { status: response.status });
         }
         return Response.json(ok({ message_id: this.sent.length }));
       }
@@ -74,7 +77,10 @@ class FakeBot {
         const response = this.editSequence.shift();
         return response ? Response.json(response.body, { status: response.status }) : Response.json(ok({ message_id: body.message_id }));
       }
-      if (method === "editMessageReplyMarkup") return Response.json(ok(true));
+      if (method === "editMessageReplyMarkup") {
+        const response = this.replyMarkupSequence.shift();
+        return response ? Response.json(response.body, { status: response.status }) : Response.json(ok(true));
+      }
       if (method === "deleteMessage") return Response.json(ok(true));
       if (method === "answerCallbackQuery") {
         if (this.nextCallbackAnswer) {
@@ -237,6 +243,19 @@ describe("Telegram startup and polling", () => {
     const f = fixture({ paired: true, pollStatus: 503, sleep: async ms => { delays.push(ms); return new Promise(() => {}); } });
     await eventually(() => delays.includes(2_000));
     expect(f.telegram.health().state).toBe("error");
+  });
+  test("keeps the error state while the retry poll is still in flight", async () => {
+    const f = fixture({ paired: true, pollStatus: 502 });
+    await eventually(() => f.bot.count("getUpdates") === 2, "retry poll in flight");
+    await Bun.sleep(20);
+    expect(f.telegram.health().state).toBe("error");
+  });
+  test("returns to ok once the retry poll succeeds", async () => {
+    const f = fixture({ paired: true, pollStatus: 502 });
+    await eventually(() => f.bot.count("getUpdates") === 2, "retry poll in flight");
+    f.bot.enqueue(message("/help"));
+    await eventually(() => f.db.getSetting("telegram.offset") === "2", "retry poll update processed");
+    expect(f.telegram.health().state).toBe("ok");
   });
   test("persists the next update offset after a processed message", async () => {
     const f = await pairedFixture();
@@ -830,6 +849,17 @@ describe("Telegram alerts", () => {
     await eventually(() => f.telegram.health().sent === 1);
     expect(f.telegram.health().sent).toBe(1);
   });
+  test("does not resend a message whose 200 response body cannot be read", async () => {
+    const reports: string[] = [];
+    const f = await pairedFixture({ reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    f.bot.sendSequence = [{ status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    f.telegram.observe(dto("needs_input"));
+    await apiSettled(() => f.bot.count("sendMessage") === 1 && reports.length === 1, "ambiguous send");
+    await Bun.sleep(50);
+    expect(f.bot.count("sendMessage")).toBe(1);
+    expect(reports).toEqual(["telegram send ambiguous:TG_BODY_UNREADABLE"]);
+    expect(f.telegram.health()).toMatchObject({ ambiguous: 1, sent: 0 });
+  });
   test("release review: a failed session does not discard its queued sibling", async () => {
     const f = await pairedFixture();
     f.bot.sendSequence = Array.from({ length: 4 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }));
@@ -998,6 +1028,45 @@ describe("Telegram topic delivery", () => {
     expect(calls[0].body).toMatchObject({ chat_id: String(group), message_thread_id: 42 });
     expect(calls[1].body.chat_id).toBe(String(group));
     expect(calls[1].body).not.toHaveProperty("message_thread_id");
+  });
+
+  test("does not fall back to General when a topic send's 200 response cannot be read", async () => {
+    const reports: string[] = [];
+    const f = await topicFixture({ reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    f.bot.sendSequence = [{ status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    f.telegram.observe(dto("needs_input", { project: "intake" }));
+    await apiSettled(() => sendCalls(f.bot).length === 1 && reports.length === 1, "ambiguous topic send");
+    await Bun.sleep(50);
+
+    // Telegram may already show the alert in its topic; a General copy could show it twice.
+    expect(sendCalls(f.bot).map(call => call.body.message_thread_id)).toEqual([42]);
+    expect(reports).toEqual(["telegram send ambiguous:TG_BODY_UNREADABLE"]);
+    // It is not known to be lost, so it is counted as ambiguous and not as dropped.
+    expect(f.telegram.health()).toMatchObject({ ambiguous: 1, dropped: 0, sent: 0 });
+  });
+
+  test("a 200 whose JSON is not a Telegram response is ambiguous, sent once, and not copied to General", async () => {
+    const reports: string[] = [];
+    const f = await topicFixture({ reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    f.bot.sendSequence = [{ status: 200, body: { proxy_error: true } }];
+    f.telegram.observe(dto("needs_input", { project: "intake" }));
+    await apiSettled(() => sendCalls(f.bot).length >= 1, "proxy response send");
+    await Bun.sleep(50);
+
+    expect(sendCalls(f.bot).map(call => call.body.message_thread_id)).toEqual([42]);
+    expect(reports).toEqual(["telegram send ambiguous:TG_BODY_UNREADABLE"]);
+    expect(f.telegram.health()).toMatchObject({ ambiguous: 1, dropped: 0, sent: 0 });
+  });
+
+  test("an unreadable 200 from the General fallback is counted as ambiguous, not dropped", async () => {
+    const f = await topicFixture();
+    f.bot.sendSequence = [failed(400), { status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    f.telegram.observe(dto("needs_input", { project: "intake" }));
+    await apiSettled(() => sendCalls(f.bot).length === 2 && f.telegram.health().ambiguous === 1, "ambiguous General send");
+    await Bun.sleep(50);
+
+    expect(sendCalls(f.bot)).toHaveLength(2);
+    expect(f.telegram.health()).toMatchObject({ ambiguous: 1, dropped: 0, sent: 0 });
   });
 
   test("falls back from a topic 403 to General", async () => {
@@ -3265,6 +3334,240 @@ describe("Telegram native question answers", () => {
     expect(questionMessages(f.bot)).toHaveLength(beforeReplay);
   });
 
+
+  test("retries a question card whose send failed on the sweep, and only once", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    f.bot.sendSequence = Array.from({ length: 4 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }));
+    const { id } = registerClaudeQuestion(f, "retried-question", [
+      { id: "choice", question: "Retry this question?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => questionMessages(f.bot).length === 4, "failed question attempts");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+
+    sweep();
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).length === 1, "retried question card");
+    expect(questionMessages(f.bot)).toHaveLength(5);
+    expect(questionMessages(f.bot).at(-1)!.text).toContain("Retry this question?");
+
+    sweep();
+    await Bun.sleep(50);
+    expect(questionMessages(f.bot)).toHaveLength(5);
+  });
+  test("drops a failed question card without sending it when the question was answered before the sweep", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    f.bot.sendSequence = Array.from({ length: 4 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }));
+    const { id, key } = registerClaudeQuestion(f, "answered-before-sweep", [
+      { id: "choice", question: "Answered before retry?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => questionMessages(f.bot).length === 4, "failed question attempts");
+    f.db.applyEvent({ host: "synthetic-host", harness: "claude", sessionId: "answered-before-sweep", kind: "prompt",
+      ts: f.clock.now, text: "Answered in the console", interactive: true });
+    f.telegram.observe(f.db.getSession(key)!, "prompt");
+    expect(f.db.getSession(key)!.status).not.toBe("needs_input");
+
+    sweep();
+    await Bun.sleep(50);
+    expect(questionMessages(f.bot)).toHaveLength(4);
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+  });
+
+  test("does not retry a question card whose 200 response was unreadable", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    f.bot.sendSequence = [{ status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    const { id } = registerClaudeQuestion(f, "ambiguous-question", [
+      { id: "choice", question: "Ambiguous question?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => questionMessages(f.bot).length === 1, "ambiguous question send");
+    sweep();
+    await Bun.sleep(50);
+    expect(questionMessages(f.bot)).toHaveLength(1);
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+  });
+
+  test("a long question resumes at the page that failed and does not repost the pages already in the chat", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    // Page 1, then the needs-input alert (queued before page 2), then page 2 fails on every in-call attempt.
+    f.bot.sendSequence = [{ status: 200, body: ok({ message_id: 701 }) }, { status: 200, body: ok({ message_id: 702 }) },
+      ...Array.from({ length: 4 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }))];
+    const { id } = registerClaudeQuestion(f, "long-question", [
+      { id: "choice", question: `${"Long synthetic question text. ".repeat(30)}Choose one?`, options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => f.bot.count("sendMessage") === 6, "first page and failed keyboard page");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+
+    sweep();
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).length === 1, "resumed keyboard page");
+    expect(questionMessages(f.bot).filter(send => send.text.includes("Part 1/2"))).toHaveLength(1);
+    expect(f.telegram.health()).toMatchObject({ dropped: 0 });
+  });
+
+  test("a long question whose keyboard page keeps failing stops retrying after ten attempts", async () => {
+    let sweep!: () => void;
+    // The clock stands still, so the question does not expire and only the attempt limit can end the retries.
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, sleep: async () => {},
+      setTimer: fn => { sweep = fn; return () => {}; } });
+    // Page 1, then the needs-input alert, then page 2 fails on every attempt.
+    f.bot.sendSequence = [{ status: 200, body: ok({ message_id: 801 }) }, { status: 200, body: ok({ message_id: 802 }) },
+      ...Array.from({ length: 4 * 12 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }))];
+    const { id } = registerClaudeQuestion(f, "stuck-question", [
+      { id: "choice", question: `${"Stuck synthetic question text. ".repeat(30)}Choose one?`, options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => f.bot.count("sendMessage") === 6, "first page and failed keyboard page");
+    // The first send and nine sweeps are the ten attempts. Each attempt posts the keyboard page four times.
+    for (let attempt = 2; attempt <= 10; attempt++) {
+      sweep();
+      await apiSettled(() => f.bot.count("sendMessage") === 2 + 4 * attempt, `attempt ${attempt}`);
+    }
+    // The script still holds failures, so a further attempt would post; the sweeps after the tenth post nothing.
+    for (let extra = 0; extra < 3; extra++) {
+      sweep();
+      await Bun.sleep(50);
+    }
+    expect(f.bot.count("sendMessage")).toBe(42);
+    expect(questionMessages(f.bot).filter(send => send.text.includes("Part 1/2"))).toHaveLength(1);
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    expect(f.telegram.health()).toMatchObject({ dropped: 1 });
+  });
+
+  test("an ambiguous later question keeps the keyboard of the question already delivered and is not sent again", async () => {
+    let sweep!: () => void;
+    const reports: string[] = [];
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; },
+      reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    // First question, then the needs-input alert, then the second question's 200 is unreadable.
+    f.bot.sendSequence = [{ status: 200, body: ok({ message_id: 901 }) }, { status: 200, body: ok({ message_id: 902 }) },
+      { status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    const { id } = registerClaudeQuestion(f, "two-question-card", [
+      { id: "first", question: "First synthetic question?", options: [{ label: "Yes" }, { label: "No" }] },
+      { id: "second", question: "Second synthetic question?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => reports.length === 1 && f.bot.count("sendMessage") === 3, "ambiguous second question");
+    await Bun.sleep(50);
+    expect(reports).toEqual(["telegram send ambiguous:TG_BODY_UNREADABLE"]);
+    expect(f.bot.count("editMessageReplyMarkup")).toBe(0);
+
+    sweep();
+    await Bun.sleep(50);
+    expect(f.bot.sent.filter(send => String(send.text).includes("Question 2/2"))).toHaveLength(1);
+    expect(f.bot.count("sendMessage")).toBe(3);
+    expect(f.bot.count("editMessageReplyMarkup")).toBe(0);
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
+  });
+
+  test("a parked question card keeps the picks already made when its retry succeeds", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    const failed = { status: 503, body: { ok: false, error_code: 503 } };
+    // Question 1, then the needs-input alert. Question 2 fails in four attempts, the first sweep's retry fails in four
+    // more, and the second sweep's retry is delivered.
+    f.bot.sendSequence = [{ status: 200, body: ok({ message_id: 1001 }) }, { status: 200, body: ok({ message_id: 1002 }) },
+      ...Array.from({ length: 8 }, () => failed), { status: 200, body: ok({ message_id: 1003 }) }];
+    const { id, key, toolUseId } = registerClaudeQuestion(f, "parked-picks", [
+      { id: "first", question: "First synthetic question?", options: [{ label: "Alpha" }, { label: "Beta" }], multi: true },
+      { id: "second", question: "Second synthetic question?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    const wait = f.replies!.waitQuestion(key, id, toolUseId, 30_000);
+    await apiSettled(() => f.bot.count("sendMessage") === 6, "first question delivered and second parked");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
+    const q1 = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt && item.questionIndex === 0)!;
+
+    // The owner ticks option 1 on the delivered question 1 while its second question is parked.
+    tapQuestion(f, "park-pick-first", id, 0, "0", q1.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 1, "question 1 pick while parked");
+    expect(f.bot.calls.find(call => call.method === "answerCallbackQuery")!.body.text).toBe("Selected option 1.");
+
+    sweep();
+    await apiSettled(() => f.bot.count("sendMessage") === 10, "second parked attempt");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
+
+    sweep();
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).length === 2, "question 2 delivered on the retry");
+    const q2 = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt && item.questionIndex === 1)!;
+    tapQuestion(f, "park-pick-second", id, 1, "0", q2.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 2, "question 2 pick");
+    tapQuestion(f, "park-submit", id, 1, "s", q2.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 3, "answer submission");
+    expect(f.bot.calls.filter(call => call.method === "answerCallbackQuery").at(-1)!.body.text).toBe("Answers sent to Claude.");
+    expect(await wait).toEqual({
+      status: 200,
+      answers: { "First synthetic question?": "Alpha", "Second synthetic question?": "Yes" },
+    });
+  });
+
+  test("an ambiguous question is not sent again when its session reports another event", async () => {
+    const reports: string[] = [];
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() },
+      reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    // The question is the first send, and its 200 is unreadable.
+    f.bot.sendSequence = [{ status: 200, body: null, raw: '{"ok":true,"result":{"message_id":' }];
+    const { id, key } = registerClaudeQuestion(f, "ambiguous-then-event", [
+      { id: "choice", question: "Sent once?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => reports.length === 1 && questionMessages(f.bot).length === 1, "ambiguous question send");
+    await Bun.sleep(50);
+    const sends = f.bot.count("sendMessage");
+
+    // The question is still pending and the session reports again, twice.
+    for (const kind of ["notification", "question"]) {
+      f.telegram.observe(f.db.getSession(key)!, kind);
+      await Bun.sleep(50);
+    }
+    expect(questionMessages(f.bot)).toHaveLength(1);
+    expect(f.bot.count("sendMessage")).toBe(sends);
+    expect(reports).toEqual(["telegram send ambiguous:TG_BODY_UNREADABLE"]);
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    expect(f.telegram.health()).toMatchObject({ ambiguous: 1, dropped: 0 });
+  });
+
+  test("a single-page question whose retry succeeds is counted once, as sent and not as dropped", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    f.bot.sendSequence = Array.from({ length: 4 }, () => ({ status: 503, body: { ok: false, error_code: 503 } }));
+    const { id } = registerClaudeQuestion(f, "counted-once-question", [
+      { id: "choice", question: "Counted once?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    await apiSettled(() => questionMessages(f.bot).length === 4, "failed question attempts");
+
+    sweep();
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).length === 1, "retried single-page question");
+    expect(questionMessages(f.bot)).toHaveLength(5);
+    expect(f.telegram.health()).toMatchObject({ dropped: 0 });
+  });
+
+  test("does not report a keyboard edit that Telegram answers as not modified", async () => {
+    const reports: string[] = [];
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() },
+      reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    f.bot.replyMarkupSequence = [{ status: 400, body: { ok: false, error_code: 400,
+      description: "Bad Request: message is not modified: specified new message content and reply markup are exactly the same" } }];
+    const { id } = registerClaudeQuestion(f, "unchanged-keyboard", [
+      { id: "colors", question: "Which colors?", options: [{ label: "Red" }, { label: "Green" }], multi: true },
+    ]);
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).some(item => !item.prompt), "question card");
+    const card = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt)!;
+    tapQuestion(f, "unchanged-tap", id, 0, "0", card.messageId);
+    await apiSettled(() => f.bot.count("editMessageReplyMarkup") === 1 && f.bot.count("answerCallbackQuery") === 1, "keyboard edit");
+    await Bun.sleep(20);
+    expect(reports).toEqual([]);
+  });
+  test("still reports a keyboard edit that fails for another reason", async () => {
+    const reports: string[] = [];
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() },
+      reportError: (area, error) => reports.push(`${area}:${(error as { code?: string }).code}`) });
+    f.bot.replyMarkupSequence = [{ status: 400, body: { ok: false, error_code: 400, description: "Bad Request: message to edit not found" } }];
+    const { id } = registerClaudeQuestion(f, "rejected-keyboard", [
+      { id: "colors", question: "Which colors?", options: [{ label: "Red" }, { label: "Green" }], multi: true },
+    ]);
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).some(item => !item.prompt), "question card");
+    const card = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt)!;
+    tapQuestion(f, "rejected-tap", id, 0, "0", card.messageId);
+    await eventually(() => reports.length === 1, "keyboard edit report");
+    expect(reports).toEqual(["telegram question keyboard:TG_HTTP_400"]);
+  });
 
   test.each([
     ["option", false], ["custom", false], ["option", true], ["custom", true],

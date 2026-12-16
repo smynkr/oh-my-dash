@@ -1532,6 +1532,82 @@ test("OMP heartbeats keep only their terminal visible, preserve history, and can
   } finally { await stream.close(); }
 });
 
+test("OMP heartbeat activity repairs a status left by a lost event without overriding hook events or pending prompts", async () => {
+  let clock = 1_000_000;
+  app.close();
+  app = createDashServer({ port: 0, dataPath: ":memory:", backfill: false, liveness: false,
+    now: () => clock, pollClaude: async () => [], pollOmp: async () => null });
+  base = `http://127.0.0.1:${app.server.port}`;
+  const host = localHost();
+  const key = (sessionId: string) => `${host}|omp|${sessionId}`;
+  const event = (sessionId: string, kind: string, extra: Record<string, unknown> = {}) => fetch(`${base}/ingest/omp`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, harness: "omp", sessionId, kind, interactive: true, ...extra }),
+  });
+  const beat = (sessionId: string, activity?: string) => fetch(`${base}/ingest/liveness/omp`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Dash-Host": host, ...(activity ? { "X-Dash-Activity": activity } : {}) },
+    body: JSON.stringify({ sessionId }),
+  });
+  const status = (sessionId: string) => app.db.getSession(key(sessionId))?.status;
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  // The next broadcast for one session; broadcasts for the other sessions in this test are skipped.
+  const broadcast = async (sessionId: string) => {
+    for (;;) {
+      const session = await stream.nextEvent("session");
+      if (session.key === key(sessionId)) return session;
+    }
+  };
+  try {
+    await stream.nextFrame();
+    // The response of an aborted or text-less turn never arrives: the session is left "working".
+    await event("stuck", "prompt", { text: "synthetic prompt" });
+    expect(await broadcast("stuck")).toMatchObject({ status: "working" });
+    clock += 59_000;
+    await beat("stuck", "idle");
+    clock += 1_000;
+    await beat("stuck", "idle");
+    expect(status("stuck")).toBe("working");
+    clock += 1;
+    await beat("stuck", "idle");
+    expect(await broadcast("stuck")).toMatchObject({ status: "your_turn", alive: true });
+
+    // A turn whose prompt was lost shows as working again, but a fresh hook event outranks the claim.
+    await beat("stuck", "busy");
+    expect(await broadcast("stuck")).toMatchObject({ status: "working" });
+    await event("stuck", "response", { text: "synthetic response" });
+    expect(await broadcast("stuck")).toMatchObject({ status: "your_turn" });
+    clock += 20_000;
+    await beat("stuck", "busy");
+    expect(status("stuck")).toBe("your_turn");
+
+    // One idle report between two loops of a run, a report without a claim, or an unknown claim ends nothing.
+    await event("running", "prompt", { text: "synthetic prompt" });
+    clock += 120_000;
+    for (const claim of ["idle", "busy", "idle", undefined, "idle", "finished", "idle"]) {
+      await beat("running", claim);
+      clock += 30_000;
+    }
+    expect(app.db.getSession(key("running"))).toMatchObject({ status: "working", alive: true });
+    expect(app.malformedCount).toBe(0);
+
+    // OMP's loop keeps running while it waits for an approval, so the claim must not clear the prompt.
+    await event("asking", "permission", { detail: "bash" });
+    clock += 120_000;
+    for (const claim of ["busy", "busy", "idle", "idle"]) await beat("asking", claim);
+    expect(app.db.getSession(key("asking"))).toMatchObject({ status: "needs_input", needsReason: "permission" });
+
+    // A session the hub never saw start is placed by its first claim, and shutdown stays final.
+    await beat("unseen", "busy");
+    expect(await broadcast("unseen")).toMatchObject({ status: "working", alive: true });
+    await event("unseen", "session_end");
+    await beat("unseen", "idle");
+    await beat("unseen", "idle");
+    expect(app.db.getSession(key("unseen"))).toMatchObject({ status: "ended", alive: false });
+    // Heartbeats stay out of the activity timeline.
+    expect(app.db.sqlite.query("SELECT COUNT(*) AS n FROM events WHERE kind='liveness'").get()).toEqual({ n: 0 });
+  } finally { await stream.close(); }
+});
+
 test("a local OMP heartbeat recovers a missed start but cannot refresh a different machine", async () => {
   const post = (host: string, sessionId: string) => fetch(`${base}/ingest/liveness/omp`, {
     method: "POST", headers: { "X-Dash-Host": host, "Content-Type": "application/json" }, body: JSON.stringify({ sessionId }),

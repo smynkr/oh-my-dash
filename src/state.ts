@@ -44,6 +44,21 @@ export function reduceState(previous: SessionState, event: NormalizedEvent): Ses
   return next;
 }
 
+/**
+ * An OMP heartbeat can say whether the terminal's agent loop is running. Hook events stay authoritative; this
+ * only repairs a status left behind when an event never arrived (a lost post, a hub restart, a turn that ended
+ * without text). The loop also runs while a question or approval is pending, so needs_input is never touched,
+ * and one idle report can fall between two loops of the same run, so ending a turn takes two in a row.
+ */
+export function reduceOmpActivity(status: Status, activity: "busy" | "idle" | undefined,
+  previousActivity: string | null | undefined, now: number, lastHookEventTs?: number): Status {
+  const age = lastHookEventTs == null ? Infinity : now - lastHookEventTs;
+  if (activity === "busy" && (status === "unknown" || (status === "your_turn" && age > 20_000))) return "working";
+  if (activity === "idle" && (status === "unknown" ||
+    (status === "working" && age > 60_000 && previousActivity === "idle"))) return "your_turn";
+  return status;
+}
+
 export function reduceLiveness(previous: SessionState, liveness: string | undefined, now: number, lastHookEventTs?: number): SessionState {
   const age = lastHookEventTs == null ? Infinity : now - lastHookEventTs;
   const next = { ...previous };

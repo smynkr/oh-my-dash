@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { normalizeClaude, normalizeCodex, normalizeOmp, claudeInteractive, describePrompt, normalizeRecommendedQuestionAnswers, type NormalizedEvent } from "../src/normalize.ts";
-import { reduceLiveness, reduceState, type SessionState } from "../src/state.ts";
+import { reduceLiveness, reduceOmpActivity, reduceState, type SessionState } from "../src/state.ts";
 
 const headers = new Headers({ "X-Dash-Host": "test-host", "X-Dash-Entrypoint": "cli", "X-Dash-Attended": "1" });
 const base = { session_id: "synthetic-session", cwd: "/synthetic/project", transcript_path: "/synthetic/a.jsonl" };
@@ -130,6 +130,25 @@ describe("pure status reducer", () => {
       .toMatchObject({status:"needs_input",needsReason:"permission"});
     expect(reduceState(initial,ompEvent("question_answered",{questionIdentity:"question_identity_one"})).status).toBe("unknown");
     expect(reduceState(second,ompEvent("response"))).toMatchObject({status:"your_turn",pendingQuestionId:null});
+  });
+  test("OMP activity claims repair a missed event but never end a turn on one idle report or touch a pending prompt", () => {
+    const now = 100_000;
+    expect(reduceOmpActivity("unknown","busy",undefined,now)).toBe("working");
+    expect(reduceOmpActivity("unknown","idle",undefined,now)).toBe("your_turn");
+    expect(reduceOmpActivity("your_turn","busy","idle",now,now-20_000)).toBe("your_turn");
+    expect(reduceOmpActivity("your_turn","busy","idle",now,now-20_001)).toBe("working");
+    // A turn ends only on a second idle report in a row, and only once hook events have been quiet for a minute.
+    expect(reduceOmpActivity("working","idle","idle",now,now-60_000)).toBe("working");
+    expect(reduceOmpActivity("working","idle","idle",now,now-60_001)).toBe("your_turn");
+    for (const previous of ["busy",null,undefined,"waiting"])
+      expect(reduceOmpActivity("working","idle",previous,now,now-600_000)).toBe("working");
+    // OMP's loop keeps running while a question or approval waits, so neither claim says anything about it.
+    for (const activity of ["busy","idle",undefined] as const) {
+      expect(reduceOmpActivity("needs_input",activity,"idle",now,now-600_000)).toBe("needs_input");
+      expect(reduceOmpActivity("ended",activity,"idle",now,now-600_000)).toBe("ended");
+    }
+    for (const status of ["unknown","working","your_turn"] as const)
+      expect(reduceOmpActivity(status,undefined,"idle",now,now-600_000)).toBe(status);
   });
   test("liveness transitions fill gaps and defer to recent hook events", () => {
     const now = 100_000;

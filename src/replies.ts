@@ -654,12 +654,16 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
         protocol: waiter.harness === "claude" ? "claude-waiter" : waiter.harness === "codex" ? "codex-control" :
           waiter.harness === "agy" ? "agy-commit" : waiter.commitCapable ? "omp-commit" : "omp-legacy" };
     },
-    ackOmp(id: number, waiterId: string, answer: "sent" | "deferred", peer = "loopback") {
+    // "unsent": the terminal left the session after asking to commit and never injected the reply. A committed
+    // lease that simply ran out would be recorded as delivered, so the extension says so and the reply is cancelled.
+    ackOmp(id: number, waiterId: string, answer: "sent" | "deferred" | "unsent", peer = "loopback") {
       const ackKey = `${id}:${waiterId}:${peer}:${answer}`;
       if (acks.has(ackKey)) return true;
       const lease = leases.get(id);
+      // The session's own end may already have cancelled a lease the hub never committed; that reply was not sent either.
+      if (!lease && answer === "unsent") { const done = db.getReply(id)?.state; return done === "cancelled" || done === "expired"; }
       if (!lease || lease.harness !== "omp" || lease.waiterId !== waiterId || lease.peer !== peer) return false;
-      const reply = answer === "sent" ? db.ackReply(id, now()) : db.deferReply(id, now());
+      const reply = answer === "sent" ? db.ackReply(id, now()) : answer === "unsent" ? db.cancelUnsentReply(id, now()) : db.deferReply(id, now());
       if (!reply) return false;
       leases.delete(id);
       acks.add(ackKey);
@@ -668,7 +672,8 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
         const dto = db.getSession(reply.sessionKey);
         outcome(reply, "delivered", dto);
         syntheticPrompt(dto, reply.source);
-      } else tryDispatch(reply.sessionKey);
+      } else if (answer === "unsent") outcome(reply, "cancelled", db.getSession(reply.sessionKey));
+      else tryDispatch(reply.sessionKey);
       return true;
     },
     ackAgy(id: number, waiterId: string, answer: "sent" | "deferred", peer = "loopback") {

@@ -145,12 +145,15 @@ const syntheticAskQuestions = [
     globalThis.setInterval = ((fn: () => void) => { ticks.add(fn); return fn; }) as unknown as typeof setInterval;
     globalThis.clearInterval = ((fn: () => void) => { ticks.delete(fn); }) as unknown as typeof clearInterval;
     const other = { ...interactiveCtx, sessionManager: { getSessionId: () => "other-session" } };
+    // Every terminal is its own OMP process and loads its own instance of the extension.
+    const otherHandlers = new Map<string, Handler>();
+    extension({ on: (name, handler) => otherHandlers.set(name, handler), getSessionName: () => "Other title" });
     try {
       fire("session_start", {}, headlessCtx);
       expect(ticks.size).toBe(0);
       fire("session_start");
       fire("session_start");
-      fire("session_start", {}, other);
+      otherHandlers.get("session_start")!({}, other);
       posts.length = 0;
       for (const tick of ticks) tick();
       expect(posts.map(p => p.body)).toEqual([{ sessionId: "synthetic-session" }, { sessionId: "other-session" }]);
@@ -160,12 +163,509 @@ const syntheticAskQuestions = [
       posts.length = 0;
       for (const tick of ticks) tick();
       expect(posts.map(p => p.body)).toEqual([{ sessionId: "other-session" }]);
-      fire("session_shutdown", {}, other);
+      otherHandlers.get("session_shutdown")!({}, other);
       expect(ticks.size).toBe(0);
     } finally {
       globalThis.setInterval = originalInterval;
       globalThis.clearInterval = originalClear;
     }
+  });
+
+  // /new, /resume, fork and branch replace the session inside one OMP process without another session_start.
+  function switchingTerminal(extra: Record<string, unknown> = {}) {
+    const state = { id: "first-session" };
+    const ctx = { ...interactiveCtx, ...extra, sessionManager: { getSessionId: () => state.id } };
+    return { state, ctx };
+  }
+  function fakeIntervals() {
+    const originalInterval = globalThis.setInterval, originalClear = globalThis.clearInterval;
+    const ticks = new Set<() => void>();
+    globalThis.setInterval = ((fn: () => void) => { ticks.add(fn); return fn; }) as unknown as typeof setInterval;
+    globalThis.clearInterval = ((fn: () => void) => { ticks.delete(fn); }) as unknown as typeof clearInterval;
+    return { ticks, restore: () => { globalThis.setInterval = originalInterval; globalThis.clearInterval = originalClear; } };
+  }
+  const feed = () => posts.filter(p => !p.url.includes("/ingest/liveness/omp"))
+    .map(p => ({ sessionId: p.body.sessionId, kind: p.body.kind, detail: p.body.detail, title: p.body.title, text: p.body.text }));
+  const beats = () => posts.filter(p => p.url.includes("/ingest/liveness/omp"))
+    .map(p => ({ body: p.body, activity: new Headers(p.options.headers).get("X-Dash-Activity") }));
+
+  test("a session switch moves the heartbeat and reply poller, ends the old session and starts the new one", async () => {
+    const waits: Array<{ session: string | null; signal: AbortSignal }> = [];
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) {
+        const signal = options?.signal as AbortSignal;
+        waits.push({ session: new URL(value).searchParams.get("session"), signal });
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+      }
+      posts.push({ url: value, body: JSON.parse(String(options?.body)), options: options ?? {} });
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), getSessionName: () => `Title of ${state.id}`, sendUserMessage: () => {} });
+      fire("session_start", {}, ctx);
+      state.id = "second-session";
+      fire("session_switch", { reason: "resume", previousSessionFile: "/synthetic/first.jsonl" }, ctx);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(waits.map(w => [w.session, w.signal.aborted])).toEqual([["first-session", true], ["second-session", false]]);
+      // The old session ends under its own id, without the title or cwd of the session that replaced it.
+      expect(posts.find(p => p.body.kind === "session_end")!.body)
+        .toEqual({ host: resolveHost(process.env), harness: "omp", sessionId: "first-session", kind: "session_end", interactive: true });
+      // An end waits for the earlier posts of its own session, so only the order within a session is fixed.
+      const of = (id: string) => feed().filter(e => e.sessionId === id);
+      expect(of("first-session")).toEqual([
+        { sessionId: "first-session", kind: "session_start", detail: undefined, title: "Title of first-session", text: undefined },
+        { sessionId: "first-session", kind: "session_end", detail: undefined, title: undefined, text: undefined },
+      ]);
+      expect(of("second-session")).toEqual([
+        { sessionId: "second-session", kind: "session_start", detail: "resume", title: "Title of second-session", text: undefined },
+      ]);
+      expect(feed().length).toBe(3);
+      posts.length = 0;
+      for (const tick of timers.ticks) tick();
+      expect(beats()).toEqual([{ body: { sessionId: "second-session" }, activity: "idle" }]);
+
+      posts.length = 0;
+      fire("session_switch", { reason: "resume" }, ctx);
+      expect(posts).toEqual([]);
+      state.id = "third-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      state.id = "fourth-session";
+      fire("session_branch", { previousSessionFile: "/synthetic/third.jsonl" }, ctx);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const kinds = (id: string) => of(id).map(e => [e.kind, e.detail]);
+      expect(kinds("second-session")).toEqual([["session_end", undefined]]);
+      expect(kinds("third-session")).toEqual([["session_start", undefined], ["session_end", undefined]]);
+      expect(kinds("fourth-session")).toEqual([["session_start", "fork"]]);
+      expect(feed().length).toBe(4);
+      expect(waits.filter(w => !w.signal.aborted).map(w => w.session)).toEqual(["fourth-session"]);
+
+      posts.length = 0;
+      fire("session_shutdown", {}, ctx);
+      expect(feed().map(e => [e.sessionId, e.kind])).toEqual([["fourth-session", "session_end"]]);
+      expect(timers.ticks.size).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(waits.every(w => w.signal.aborted)).toBe(true);
+    } finally { timers.restore(); }
+  });
+
+  test("a reply committed for a session the terminal has left is never injected into its replacement", async () => {
+    const reports: string[] = [], sends: unknown[][] = [], ackBodies: string[] = [];
+    const commit = Promise.withResolvers<Response>();
+    let waits = 0;
+    const oldError = console.error;
+    console.error = (...args: unknown[]) => { reports.push(args.map(String).join(" ")); };
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return ++waits === 1
+        ? Promise.resolve(Response.json({ id: 21, text: "synthetic reply for the first session", source: "web" }))
+        : new Promise(() => {});
+      if (value.includes("/reply/commit")) return commit.promise;
+      if (value.includes("/reply/ack")) {
+        // The poller's own signal is already aborted, so the acknowledgement must not ride on it.
+        if ((options?.signal as AbortSignal | undefined)?.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
+        ackBodies.push(String(options?.body));
+      }
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: (...args) => { sends.push(args); } });
+      fire("session_start", {}, ctx);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      state.id = "second-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      commit.resolve(Response.json({ ok: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(sends).toEqual([]);
+      // The hub holds the commit and would record the reply as delivered, so it is told the reply was never sent.
+      expect(ackBodies.map(body => JSON.parse(body))).toEqual([{ id: 21, waiter: expect.any(String), outcome: "unsent" }]);
+      expect(reports).toEqual([]);
+    } finally { console.error = oldError; }
+  });
+
+  test("a commit cut off by leaving the session is reported to the hub as not sent", async () => {
+    const sends: unknown[][] = [], ackBodies: string[] = [];
+    let waits = 0;
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url), signal = options?.signal as AbortSignal | undefined;
+      if (value.includes("/reply/wait/omp")) return ++waits === 1
+        ? Promise.resolve(Response.json({ id: 23, text: "synthetic reply for the first session", source: "telegram" }))
+        : new Promise(() => {});
+      // The hub may have applied the commit before the request was cut off; the extension cannot tell.
+      if (value.includes("/reply/commit")) return new Promise((_resolve, reject) =>
+        signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+      if (value.includes("/reply/ack")) {
+        if (signal?.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
+        ackBodies.push(String(options?.body));
+      }
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: (...args) => { sends.push(args); } });
+    fire("session_start", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    state.id = "second-session";
+    fire("session_switch", { reason: "resume" }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sends).toEqual([]);
+    expect(ackBodies.map(body => JSON.parse(body))).toEqual([{ id: 23, waiter: expect.any(String), outcome: "unsent" }]);
+  });
+
+  test("a hub that refuses the not-sent acknowledgement leaves the send reported as uncertain", async () => {
+    const reports: string[] = [], sends: unknown[][] = [];
+    const commit = Promise.withResolvers<Response>();
+    let waits = 0;
+    const oldError = console.error;
+    console.error = (...args: unknown[]) => { reports.push(args.map(String).join(" ")); };
+    globalThis.fetch = ((url: string | URL | Request) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return ++waits === 1
+        ? Promise.resolve(Response.json({ id: 24, text: "synthetic reply for the first session", source: "web" }))
+        : new Promise(() => {});
+      if (value.includes("/reply/commit")) return commit.promise;
+      // A hub from before this acknowledgement existed answers 400 and keeps the commit.
+      if (value.includes("/reply/ack")) return Promise.resolve(Response.json({ error: "bad request" }, { status: 400 }));
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: (...args) => { sends.push(args); } });
+      fire("session_start", {}, ctx);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      state.id = "second-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      commit.resolve(Response.json({ ok: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(sends).toEqual([]);
+      expect(reports).toEqual(["dash omp_send_uncertain"]);
+    } finally { console.error = oldError; }
+  });
+
+  test("a reply leased for a session the terminal has left is deferred, not injected", async () => {
+    const sends: unknown[][] = [], ackBodies: string[] = [];
+    const lease = Promise.withResolvers<Response>();
+    let waits = 0;
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return ++waits === 1 ? lease.promise : new Promise(() => {});
+      if (value.includes("/reply/ack")) ackBodies.push(String(options?.body));
+      return Promise.resolve(value.includes("/reply/commit") ? Response.json({ ok: true }) : new Response("{}"));
+    }) as typeof fetch;
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: (...args) => { sends.push(args); } });
+    fire("session_start", {}, ctx);
+    state.id = "second-session";
+    fire("session_switch", { reason: "resume" }, ctx);
+    lease.resolve(Response.json({ id: 22, text: "synthetic reply for the first session", source: "telegram" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sends).toEqual([]);
+    expect(ackBodies.map(body => JSON.parse(body))).toEqual([expect.objectContaining({ id: 22, outcome: "deferred" })]);
+  });
+
+  for (const outcome of ["lands", "fails"] as const) {
+    test(`a session resumed while its end is still being posted starts only after that post ${outcome}`, async () => {
+      const slowEnd = Promise.withResolvers<Response>();
+      let held = false;
+      globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+        const value = String(url);
+        if (value.includes("/reply/wait/omp")) return new Promise(() => {});
+        const body = JSON.parse(String(options?.body));
+        posts.push({ url: value, body, options: options ?? {} });
+        if (!held && body.kind === "session_end" && body.sessionId === "first-session") { held = true; return slowEnd.promise; }
+        return Promise.resolve(new Response("{}"));
+      }) as typeof fetch;
+      const timers = fakeIntervals();
+      const { state, ctx } = switchingTerminal({ isIdle: () => true });
+      const sent = (id: string) => feed().filter(e => e.sessionId === id).map(e => e.kind);
+      try {
+        extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: () => {} });
+        fire("session_start", {}, ctx);
+        state.id = "second-session";
+        fire("session_switch", { reason: "new" }, ctx);
+        state.id = "first-session";
+        fire("session_switch", { reason: "resume" }, ctx);
+        fire("input", { source: "interactive", text: "synthetic prompt after resuming" }, ctx);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // The hub ends a session for good on session_end, so nothing for the first session may overtake that post.
+        expect(sent("first-session")).toEqual(["session_start", "session_end"]);
+        expect(sent("second-session")).toEqual(["session_start", "session_end"]);
+
+        if (outcome === "lands") slowEnd.resolve(new Response("{}"));
+        else slowEnd.reject(new DOMException("timed out", "TimeoutError"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(sent("first-session")).toEqual(["session_start", "session_end", "session_start", "prompt"]);
+        expect(sent("second-session")).toEqual(["session_start", "session_end"]);
+        expect(feed().at(-2)).toMatchObject({ kind: "session_start", detail: "resume" });
+      } finally { timers.restore(); }
+    });
+  }
+
+  test("a session left twice in quick succession gets its start and its second end in that order", async () => {
+    const slowEnd = Promise.withResolvers<Response>(), slowStart = Promise.withResolvers<Response>();
+    let firstEnds = 0, firstStarts = 0;
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return new Promise(() => {});
+      const body = JSON.parse(String(options?.body));
+      posts.push({ url: value, body, options: options ?? {} });
+      if (body.sessionId === "first-session" && body.kind === "session_end" && ++firstEnds === 1) return slowEnd.promise;
+      if (body.sessionId === "first-session" && body.kind === "session_start" && ++firstStarts === 2) return slowStart.promise;
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    const first = () => feed().filter(e => e.sessionId === "first-session").map(e => e.kind);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: () => {} });
+      fire("session_start", {}, ctx);
+      await settle();
+      state.id = "second-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      state.id = "first-session";
+      fire("session_switch", { reason: "resume" }, ctx);
+      state.id = "second-session";
+      fire("session_switch", { reason: "resume" }, ctx);
+      await settle();
+      // The first end is still on its way: neither the resumed start nor the second end may pass it.
+      expect(first()).toEqual(["session_start", "session_end"]);
+      slowEnd.resolve(new Response("{}"));
+      await settle();
+      // The second end waits for the start made before it, so the hub cannot be left with the session live.
+      expect(first()).toEqual(["session_start", "session_end", "session_start"]);
+      slowStart.resolve(new Response("{}"));
+      await settle();
+      expect(first()).toEqual(["session_start", "session_end", "session_start", "session_end"]);
+    } finally { timers.restore(); }
+  });
+
+  test("a session's end waits for a post of that session that is still on its way", async () => {
+    const slowStart = Promise.withResolvers<Response>();
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return new Promise(() => {});
+      const body = JSON.parse(String(options?.body));
+      posts.push({ url: value, body, options: options ?? {} });
+      if (body.sessionId === "second-session" && body.kind === "session_start") return slowStart.promise;
+      return Promise.resolve(new Response("{}"));
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    const second = () => feed().filter(e => e.sessionId === "second-session").map(e => e.kind);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: () => {} });
+      fire("session_start", {}, ctx);
+      await settle();
+      state.id = "second-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      state.id = "third-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      await settle();
+      expect(second()).toEqual(["session_start"]);
+      slowStart.resolve(new Response("{}"));
+      await settle();
+      expect(second()).toEqual(["session_start", "session_end"]);
+    } finally { timers.restore(); }
+  });
+
+  test("only a session end waits for earlier posts, so a hub that stops answering builds no queue", async () => {
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) return new Promise(() => {});
+      posts.push({ url: value, body: JSON.parse(String(options?.body)), options: options ?? {} });
+      return new Promise(() => {});
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    try {
+      fire("session_start");
+      for (let i = 0; i < 60; i++) fire("input", { source: "interactive", text: `synthetic prompt ${i}` });
+      // Ordinary posts are never held behind one another: all of them are out although none was answered.
+      expect(feed().map(e => e.kind)).toEqual(["session_start", ...Array.from({ length: 60 }, () => "prompt")]);
+      // The end waits for them, so it cannot reach the hub before a post made earlier.
+      fire("session_shutdown");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(feed().some(e => e.kind === "session_end")).toBe(false);
+    } finally { timers.restore(); }
+  });
+
+  test("a resumed session the hub still counts as ended keeps asking for replies until the hub has it back", async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      delays.push(Number(delay));
+      return originalSetTimeout(callback, 0, ...args);
+    }) as typeof setTimeout;
+    const settle = () => new Promise((resolve) => originalSetTimeout(resolve, 5));
+    const sends: unknown[][] = [];
+    let resumed = false, answered = 0;
+    globalThis.fetch = ((url: string | URL | Request, options?: RequestInit) => {
+      const value = String(url);
+      if (value.includes("/reply/wait/omp")) {
+        const signal = options?.signal as AbortSignal;
+        if (new URL(value).searchParams.get("session") === "first-session" && resumed) {
+          // The poll for the resumed session reaches the hub before its session_start: twice the hub still has it ended.
+          if (++answered <= 2) return Promise.resolve(new Response(null, { status: 410 }));
+          if (answered === 3) return Promise.resolve(Response.json({ id: 31, text: "synthetic reply after resuming", source: "web" }));
+        }
+        return new Promise<Response>((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+      }
+      return Promise.resolve(value.includes("/reply/commit") ? Response.json({ ok: true }) : new Response("{}"));
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    const { state, ctx } = switchingTerminal({ isIdle: () => true });
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: (...args) => { sends.push(args); } });
+      fire("session_start", {}, ctx);
+      state.id = "second-session";
+      fire("session_switch", { reason: "new" }, ctx);
+      await settle();
+      resumed = true;
+      state.id = "first-session";
+      fire("session_switch", { reason: "resume" }, ctx);
+      for (let turn = 0; turn < 500 && !sends.length; turn++) await new Promise((resolve) => originalSetTimeout(resolve, 1));
+      expect(sends).toEqual([["[dash] The owner replied from the dashboard:\nsynthetic reply after resuming"]]);
+      // It asks again after one second, then two: soon enough for a start that is on its way.
+      expect(delays.filter(delay => delay >= 1000)).toEqual([1000, 2000]);
+      fire("session_shutdown", {}, ctx);
+    } finally { timers.restore(); globalThis.setTimeout = originalSetTimeout; }
+  });
+
+  test("polling a session the hub keeps ended slows to once a minute and stops when the terminal leaves it", async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      delays.push(Number(delay));
+      return originalSetTimeout(callback, 0, ...args);
+    }) as typeof setTimeout;
+    const settle = () => new Promise((resolve) => originalSetTimeout(resolve, 5));
+    let waits = 0, held: PromiseWithResolvers<Response> | undefined;
+    globalThis.fetch = ((url: string | URL | Request) => {
+      if (!String(url).includes("/reply/wait/omp")) return Promise.resolve(new Response("{}"));
+      if (++waits <= 8) return Promise.resolve(new Response(null, { status: 410 }));
+      // The ninth answer is held past the shutdown, as a response already on its way would be.
+      held = Promise.withResolvers<Response>();
+      return held.promise;
+    }) as typeof fetch;
+    const timers = fakeIntervals();
+    try {
+      extension({ on: (name, handler) => handlers.set(name, handler), sendUserMessage: () => {} });
+      fire("session_start", {}, { ...interactiveCtx, isIdle: () => true });
+      for (let turn = 0; turn < 500 && waits < 9; turn++) await new Promise((resolve) => originalSetTimeout(resolve, 1));
+      expect(delays.filter(delay => delay >= 1000)).toEqual([1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]);
+      expect(waits).toBe(9);
+      fire("session_shutdown");
+      held!.resolve(new Response(null, { status: 410 }));
+      await settle();
+      expect(waits).toBe(9);
+    } finally { timers.restore(); globalThis.setTimeout = originalSetTimeout; }
+  });
+
+  test("an unannounced session change moves the poller and heartbeat without ending or starting sessions", () => {
+    const timers = fakeIntervals();
+    const { state, ctx } = switchingTerminal();
+    try {
+      fire("session_start", {}, ctx);
+      state.id = "second-session";
+      fire("input", { source: "interactive", text: "synthetic prompt" }, ctx);
+      expect(feed().map(e => [e.sessionId, e.kind])).toEqual([["first-session", "session_start"], ["second-session", "prompt"]]);
+      // Only an id reported by the session manager can move the terminal.
+      fire("agent_end", { sessionId: "stray-session", messages: [] }, { mode: "tui", cwd: "/synthetic/project" });
+      posts.length = 0;
+      for (const tick of timers.ticks) tick();
+      expect(beats().map(b => b.body)).toEqual([{ sessionId: "second-session" }]);
+    } finally { timers.restore(); }
+  });
+
+  test("a command line typed into an idle session is a prompt only once a turn starts", () => {
+    const idle = { ...interactiveCtx, isIdle: () => true }, busy = { ...interactiveCtx, isIdle: () => false };
+    const prompts = () => feed().filter(e => e.kind === "prompt").map(e => e.text);
+    const originalHrtime = process.hrtime.bigint;
+    let offsetMs = 0n;
+    process.hrtime.bigint = () => originalHrtime() + offsetMs * 1_000_000n;
+    try {
+      // /resume, /model and the like never start a turn; the next ordinary prompt replaces them.
+      fire("input", { source: "interactive", text: "/resume" }, idle);
+      fire("input", { source: "interactive", text: "!ls" }, idle);
+      expect(prompts()).toEqual([]);
+      fire("input", { source: "interactive", text: "synthetic ordinary prompt" }, idle);
+      fire("agent_start", {}, busy);
+      expect(prompts()).toEqual(["synthetic ordinary prompt"]);
+
+      // A skill or template command does start a turn.
+      posts.length = 0;
+      fire("input", { source: "interactive", text: "/skill:synthetic run it" }, idle);
+      expect(prompts()).toEqual([]);
+      fire("agent_start", {}, busy);
+      fire("agent_start", {}, busy);
+      expect(prompts()).toEqual(["/skill:synthetic run it"]);
+
+      // A turn that starts for another reason does not adopt an old or superseded command line.
+      posts.length = 0;
+      fire("input", { source: "interactive", text: "/model" }, idle);
+      fire("input", { source: "extension", text: "synthetic injected reply" }, idle);
+      fire("agent_start", {}, busy);
+      fire("input", { source: "interactive", text: "$ 1 + 1" }, idle);
+      offsetMs = 10_001n;
+      fire("agent_start", {}, busy);
+      expect(prompts()).toEqual([]);
+
+      // While a turn is running the line steers it, and without isIdle() nothing is known: both post at once.
+      fire("input", { source: "interactive", text: "/skill:synthetic steer" }, busy);
+      fire("input", { source: "interactive", text: "/unknown-idle-state" });
+      expect(prompts()).toEqual(["/skill:synthetic steer", "/unknown-idle-state"]);
+    } finally { process.hrtime.bigint = originalHrtime; }
+  });
+
+  test("a command line typed while a continuation is scheduled is not taken for the prompt that started it", () => {
+    const idle = { ...interactiveCtx, isIdle: () => true }, busy = { ...interactiveCtx, isIdle: () => false };
+    const prompts = () => feed().filter(e => e.kind === "prompt").map(e => e.text);
+    fire("input", { source: "interactive", text: "synthetic ordinary prompt" }, idle);
+    fire("agent_start", {}, busy);
+    // The run pauses with a continuation scheduled (a retry, say) and the terminal reads as idle meanwhile.
+    fire("agent_end", { willContinue: true, messages: [] }, idle);
+    fire("input", { source: "interactive", text: "/model" }, idle);
+    fire("agent_start", {}, busy);
+    expect(prompts()).toEqual(["synthetic ordinary prompt"]);
+
+    // Once the run has really ended, a command that starts a turn counts again.
+    fire("agent_end", { messages: [] }, idle);
+    fire("input", { source: "interactive", text: "/skill:synthetic run it" }, idle);
+    fire("agent_start", {}, busy);
+    expect(prompts()).toEqual(["synthetic ordinary prompt", "/skill:synthetic run it"]);
+  });
+
+  test("the heartbeat claims busy or idle only when the agent loop state is known", () => {
+    const timers = fakeIntervals();
+    let idle: unknown = true;
+    const ctx = { ...interactiveCtx, isIdle: () => { if (idle === "throw") throw new Error("synthetic"); return idle; } };
+    const beat = () => { posts.length = 0; for (const tick of timers.ticks) tick(); return beats(); };
+    try {
+      fire("session_start", {}, ctx);
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: "idle" }]);
+      idle = false;
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: "busy" }]);
+      // A retry, compaction or background wait leaves the loop idle although the run is not over.
+      idle = true;
+      fire("agent_end", { willContinue: true, messages: [] }, ctx);
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: null }]);
+      fire("agent_start", {}, ctx);
+      expect(beat()[0].activity).toBe("idle");
+      fire("agent_end", { willContinue: true, messages: [] }, ctx);
+      fire("agent_end", { messages: [] }, ctx);
+      expect(beat()[0].activity).toBe("idle");
+      for (const unknown of ["throw", undefined, "yes"]) {
+        idle = unknown;
+        expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: null }]);
+      }
+      fire("session_shutdown", {}, ctx);
+      fire("session_start");
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: null }]);
+    } finally { timers.restore(); }
   });
 
   test("non-interactive context does not post", () => {
