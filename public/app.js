@@ -1095,10 +1095,13 @@
     // An older list fetch can land after a newer live update and briefly drop a request that is still pending, so
     // reload and check again before calling it out of date. The hub checks the id and input hash again either way.
     if (!session) {
-      await loadSessions().catch(() => {});
+      // loadSessions resolves true once its list is applied, false when a newer fetch replaced it, and throws on failure.
+      const checked = await loadSessions().catch(() => false);
       session = pendingSession();
-      if (!session || state.replyPending.has(key)) {
-        if (!session) replyNotice(key, stale);
+      // A decision that started during the reload reports its own result; an out-of-date notice here would cover it.
+      if (state.replyPending.has(key)) return;
+      if (!session) {
+        replyNotice(key, checked === true ? stale : 'Could not check this permission request. Try again.');
         return;
       }
     }
