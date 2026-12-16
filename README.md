@@ -33,6 +33,8 @@ bun test --timeout 60000
 bun start
 ```
 
+`bun test` includes a type check (`bun run typecheck` runs it alone). It fails on a type error that is not already counted in `scripts/typecheck-baseline.json`, and when an error has been fixed but the baseline still counts it; `bun run typecheck --update` lowers the baseline and never raises it.
+
 Open <http://127.0.0.1:4777/>. Stop the server with `Ctrl-C`. The server binds to loopback only; it has no login or password. Do not expose this address or reverse-proxy port `4777` to a network. See [Security](SECURITY.md) and the [macOS runbook](docs/runbook.md) before configuring a background service or remote access.
 
 The default SQLite database is `data/dash.sqlite`; set `DASH_DATA` to use a different private data directory. Backups contain captured conversation text. `DASH_PORT` changes the local port, but `DASH_BIND` only accepts loopback addresses. The default transcript backfill window is 12 hours and can be changed with `DASH_BACKFILL_HOURS`.
@@ -132,6 +134,11 @@ The project is MIT-licensed; see [LICENSE](LICENSE). Runtime dependencies are in
 - [DOMPurify 3.4.16 — Apache 2.0](https://github.com/cure53/DOMPurify/blob/3.4.16/LICENSE) or [MPL 2.0](https://github.com/cure53/DOMPurify/blob/3.4.16/LICENSE-MPL).
 - [Marked 16.4.2 — MIT plus Markdown attribution](https://github.com/markedjs/marked/blob/v16.4.2/LICENSE.md).
 - [entities 8.1.0 — BSD 2-Clause](https://github.com/fb55/entities/blob/v8.1.0/LICENSE).
+
+The type check uses development-only dependencies, which the running server does not load:
+
+- [TypeScript 7.0.2 — Apache 2.0](https://github.com/microsoft/TypeScript/blob/v7.0.2/LICENSE.txt).
+- `@types/bun` 1.3.14 with `bun-types` 1.3.14, `@types/node` 26.6.12 and `undici-types` 8.9.0 — MIT.
 
 If redistributing a compiled application, retain the applicable third-party license text and upstream notices with that binary distribution.
 

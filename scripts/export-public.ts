@@ -6,7 +6,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export const EXPORT_PATHS = ["src", "scripts", "test", "public", "omp-extension", "agy-plugin", "launchd", "bun.lock", ".gitignore", "package.json"];
+export const EXPORT_PATHS = ["src", "scripts", "test", "public", "omp-extension", "agy-plugin", "launchd", "bun.lock", ".gitignore", "package.json", "tsconfig.json"];
 export const PUBLIC_DOC_PATHS = ["README.md", "docs/runbook.md"];
 export const PUBLIC_META_PATHS = ["LICENSE", "CONTRIBUTING.md", "SECURITY.md"];
 /** Kept from the public repo's package.json: the mirror publishes under its own identity. */

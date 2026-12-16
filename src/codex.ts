@@ -5,6 +5,7 @@ import { createInterface, type Interface as ReadLineInterface } from "node:readl
 import { homedir, hostname as osHostname } from "node:os";
 import { basename, dirname, isAbsolute, resolve, join } from "node:path";
 import type { LivenessRecord } from "./liveness.ts";
+import type { CodexAction, CodexControlInfo, NormalizedEvent } from "./normalize.ts";
 
 export interface CodexIdentityConfig { accountAlias?: string; codeHome: string }
 export interface CodexControlMessage {
