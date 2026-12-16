@@ -973,7 +973,9 @@
     if (reply.state === 'expired') return ['Expired', 'The queue deadline passed without delivery; nothing will be sent.'];
     if (reply.state === 'cancelled') return ['Cancelled', reply.cancelReason === 'stale'
       ? 'The session moved to another turn; this reply will not be sent.'
-      : 'This reply was cancelled before commitment and will not be sent.'];
+      : reply.cancelReason === 'not_sent'
+        ? 'The terminal left this session before sending the reply; it was not delivered.'
+        : 'This reply was cancelled before commitment and will not be sent.'];
     return ['Unknown', 'Delivery state could not be determined.'];
   }
   async function submitReply(key, text, answersTurn, answersQuestion, codexAction, expectedTurnId) {

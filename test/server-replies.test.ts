@@ -661,6 +661,40 @@ test("repeated OMP ack emits one terminal SSE event", async () => {
   } finally { await stream.close(); }
 });
 
+test("an OMP reply that was committed but never sent is released by the unsent acknowledgement", async () => {
+  const baseUrl = setup(true);
+  const session = seed("omp");
+  const submitted = await apiJson(baseUrl + apiReplyPath(session.key), { text: "synthetic never-sent text" });
+  expect(submitted.status).toBe(200);
+  const { replyId } = await submitted.json() as { replyId: number };
+  const lease = await fetch(baseUrl + waitPath("omp", nowMs, "&commit=1"));
+  expect(lease.status).toBe(200);
+  expect(await lease.json()).toMatchObject({ id: replyId, source: "web" });
+  await expectExactJson(await apiJson(baseUrl + "/reply/commit", { id: replyId, waiter }), 200, { ok: true });
+
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: replyId, waiter, outcome: "dropped" }), 400, { error: "bad request" });
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: replyId, waiter: "otherwaiteraaa", outcome: "unsent" }), 404, { error: "not found" });
+  expect(app!.db.getReply(replyId)?.state).toBe("leased");
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: replyId, waiter, outcome: "unsent" }), 200, { ok: true });
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: replyId, waiter, outcome: "unsent" }), 200, { ok: true });
+  expect(app!.db.getReply(replyId)).toMatchObject({ state: "cancelled", cancelReason: "not_sent", text: "" });
+  const listed = await (await fetch(baseUrl + apiListPath(session.key))).json() as { replies: Array<Record<string, unknown>> };
+  expect(listed.replies).toMatchObject([{ id: replyId, state: "cancelled", cancelReason: "not_sent" }]);
+  // Nothing is left leased, so the lease running out later cannot turn the released reply into a delivery.
+  expect(app!.db.expiredLeases(nowMs + 10 * 60_000)).toEqual([]);
+  expect(app!.db.getReply(replyId)?.state).toBe("cancelled");
+});
+
+test("the unsent acknowledgement is refused for an Antigravity reply", async () => {
+  const baseUrl = setup(true);
+  const session = seed("agy");
+  const reply = enqueue(session.key, "synthetic Antigravity text");
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: reply.id, waiter, outcome: "unsent" }), 400, { error: "bad request" });
+  // The same request with an outcome Antigravity does use gets past validation and finds no lease.
+  await expectExactJson(await apiJson(baseUrl + "/reply/ack", { id: reply.id, waiter, outcome: "sent" }), 404, { error: "not found" });
+  expect(app!.db.getReply(reply.id)?.state).toBe("queued");
+});
+
 test("OMP commit is peer-bound and legacy waiters can still acknowledge without commit", async () => {
   const baseUrl = setup(true, { tailnet: true, peers: "peer1=192.0.2.10,peer1=192.0.2.11" });
   const remote = tailnetBase;

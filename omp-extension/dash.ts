@@ -8,6 +8,12 @@
  * tool_execution_start/end, tool approvals, agent_end, session_stop, and input.
  * Ask tool input checked against v18.6.1 packages/coding-agent/src/tools/ask.ts.
  * Its questions carry id/question/header, options (label/description/preview), multi, and a zero-based recommended index.
+ * Session lifecycle checked against tag v19.7.0 (commit 3f8bb10314a384db288cd724e52bcb93b590217c),
+ * packages/coding-agent/src/extensibility/shared-events.ts, src/session/agent-session.ts, src/sdk.ts and
+ * src/modes/controllers/input-controller.ts: /new, /resume and fork raise session_switch and branching raises
+ * session_branch, neither repeats session_start; each session binds its own instance of this extension; the
+ * input event precedes slash-command handling; agent_end carries willContinue when the run goes on (retry,
+ * compaction, background work).
  */
 import { MAX_FENCE_TTL_MS, clearFenceCache, monotonicNowMs, readFenceCache, writeFenceCache } from "./fence-cache.ts";
 
@@ -32,6 +38,9 @@ type DeliveryChoice = "defer" | "answer_ask" | "prompt" | "followUp";
 type ReplySource = "telegram" | "web" | "autopilot";
 type AutopilotDelivery = { goal_id: number; expires_at: number; remaining_ttl_ms: number };
 type FenceState = { active: boolean; goalId: number | null; expiresAt: number | null; deadline: number };
+// A command line that starts a turn does so within its own submission. A turn that starts later has another
+// cause (a continue shortcut, a queued message, background work) and must not be labelled with that line.
+const DEFERRED_PROMPT_MS = 10_000;
 
 export function chooseDelivery({ idle, askPending, approvals }: { idle: boolean; askPending: boolean; approvals: number }): DeliveryChoice {
   if (approvals > 0) return "defer";
@@ -80,6 +89,15 @@ function getSessionId(event: AnyRecord, ctx: Context): string {
     : typeof event?.sessionId === "string" ? event.sessionId : "";
 }
 
+function managerSessionId(ctx: Context): string {
+  try {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    return typeof id === "string" ? id : "";
+  } catch {
+    return "";
+  }
+}
+
 function isInteractive(ctx: Context): boolean {
   try {
     // hasUI also includes ACP; only TUI represents an attached UI/TTY.
@@ -100,6 +118,27 @@ function install(pi: Pi): void {
   const fenceBySession = new Map<string, FenceState>();
   const loops = new Map<string, AbortController>();
   const heartbeats = new Map<string, NodeJS.Timeout>();
+  // A terminal runs one session at a time, but /new, /resume, fork and branch swap that session inside the
+  // process without another session_start. The reply poller and heartbeat belong to the terminal, so they
+  // follow it to the session it is on now.
+  let attachedId = "";
+  const deferredPrompts = new Map<string, { text: string; at: number }>();
+  const continuing = new Set<string>();
+  // Feed posts the hub has not answered yet, per session, and the last session_end among them.
+  const outstandingPosts = new Map<string, Set<Promise<void>>>();
+  const lastEndPost = new Map<string, Promise<void>>();
+
+  // What the heartbeat may say about the agent loop. Undefined means "no claim": the hub then only refreshes
+  // presence. Between an agent_end that announced a continuation and the next agent_start the session reports
+  // idle although its run is not over, so that window makes no claim either.
+  function activity(sessionId: string): "busy" | "idle" | undefined {
+    const ctx = ctxBySession.get(sessionId);
+    if (typeof ctx?.isIdle !== "function") return undefined;
+    let idle: unknown;
+    try { idle = ctx.isIdle(); } catch { return undefined; }
+    if (idle === false) return "busy";
+    return idle === true && !continuing.has(sessionId) ? "idle" : undefined;
+  }
 
   function startHeartbeat(sessionId: string): void {
     if (!sessionId || heartbeats.has(sessionId)) return;
@@ -107,8 +146,11 @@ function install(pi: Pi): void {
     const body = JSON.stringify({ sessionId });
     const timer = setInterval(async () => {
       try {
+        // The claim travels in a header: hubs older than it accept only the single-key body and ignore the header.
+        const state = activity(sessionId);
         await fetch(url, {
-          method: "POST", headers: { "content-type": "application/json", "X-Dash-Host": host },
+          method: "POST",
+          headers: { "content-type": "application/json", "X-Dash-Host": host, ...(state ? { "X-Dash-Activity": state } : {}) },
           body, signal: AbortSignal.timeout(5000), redirect: "error",
         });
       } catch { /* An offline hub must not interrupt the terminal. */ }
@@ -117,10 +159,52 @@ function install(pi: Pi): void {
     heartbeats.set(sessionId, timer);
   }
 
+  function detach(sessionId: string): void {
+    loops.get(sessionId)?.abort();
+    loops.delete(sessionId);
+    clearInterval(heartbeats.get(sessionId));
+    heartbeats.delete(sessionId);
+    askPending.delete(sessionId);
+    questionIdentityBySession.delete(sessionId);
+    approvals.delete(sessionId);
+    ctxBySession.delete(sessionId);
+    deferredPrompts.delete(sessionId);
+    continuing.delete(sessionId);
+  }
+
+  // Moves the terminal's reply poller and heartbeat to `sessionId`. True when the terminal was elsewhere before.
+  function attach(sessionId: string, ctx: Context): boolean {
+    if (!sessionId || sessionId === attachedId || !isInteractive(ctx)) return false;
+    const previous = attachedId;
+    attachedId = sessionId;
+    if (previous) detach(previous);
+    startReplyLoop(sessionId);
+    startHeartbeat(sessionId);
+    return true;
+  }
+
   function rememberContext(event: AnyRecord, ctx: Context): string {
     const id = sessionKey(event, ctx);
     if (id) ctxBySession.set(id, ctx);
     return id;
+  }
+
+  // Safety net for a session swap this extension was not told about: follow it with the poller and heartbeat
+  // only. Ending and starting sessions on the hub stays with the explicit lifecycle events, and only an id the
+  // session manager itself reports can move the terminal.
+  function track(event: AnyRecord, ctx: Context): string {
+    const id = rememberContext(event, ctx);
+    if (attachedId && id !== attachedId && managerSessionId(ctx) === id) attach(id, ctx);
+    return id;
+  }
+
+  // An explicit lifecycle event put the terminal on a (possibly different) session.
+  function switchSession(event: AnyRecord, ctx: Context, detail?: string): void {
+    const id = rememberContext(event, ctx);
+    const previous = attachedId;
+    if (!attach(id, ctx)) return;
+    if (previous) emitDetachedEnd(previous);
+    emit("session_start", event, ctx, undefined, detail);
   }
 
   function setActiveFence(
@@ -260,6 +344,19 @@ function install(pi: Pi): void {
     try { console.error(`dash ${code}`); } catch { /* Local reporting must not affect the session. */ }
   }
 
+  // Runs after the session's poller was aborted, so it carries its own time limit. A hub that predates this
+  // acknowledgement refuses it and keeps its commit; the send is then uncertain from here.
+  async function releaseUnsent(id: number, waiter: string): Promise<void> {
+    try {
+      const response = await fetch(`${replyBase()}/reply/ack`, {
+        method: "POST", headers: { "content-type": "application/json", "X-Dash-Host": host },
+        body: JSON.stringify({ id, waiter, outcome: "unsent" }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) reportReplyCode("omp_send_uncertain");
+    } catch { reportReplyCode("omp_send_uncertain"); }
+  }
+
   async function commitReply(id: number, waiter: string, startedAt: number, signal: AbortSignal): Promise<boolean> {
     let backoff = 250;
     while (!signal.aborted) {
@@ -296,18 +393,28 @@ function install(pi: Pi): void {
 
   async function runReplyLoop(sid: string, waiter: string, started: number, controller: AbortController): Promise<void> {
     let backoff = 5000;
+    let endedBackoff = 1000;
     while (!controller.signal.aborted) {
       try {
         const url = new URL(`${replyBase()}/reply/wait/omp`);
         url.search = new URLSearchParams({ session: sid, waiter, started: String(started), wait: "50", commit: "1" }).toString();
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
         const response = await fetch(url, { headers: { "X-Dash-Host": host }, signal });
-        if (response.status === 204) { backoff = 5000; continue; }
+        if (response.status === 204) { backoff = 5000; endedBackoff = 1000; continue; }
         if (response.status === 404) { await sleep(300_000, controller.signal); continue; }
-        if (response.status === 409 || response.status === 410) return;
+        if (response.status === 409) return;
+        // 410: the hub has this session as ended. This loop runs only while the terminal is on the session, so the
+        // hub is behind: a resumed session's start may still be on its way, and a later prompt revives an ended
+        // session too. Ask again, quickly at first; leaving the session or shutting down aborts the loop.
+        if (response.status === 410) {
+          await sleep(endedBackoff, controller.signal);
+          endedBackoff = Math.min(endedBackoff * 2, 60_000);
+          continue;
+        }
         if (response.status >= 500) { await sleep(backoff, controller.signal); backoff = Math.min(backoff * 2, 60_000); continue; }
         if (response.status !== 200) { await sleep(5000, controller.signal); continue; }
         backoff = 5000;
+        endedBackoff = 1000;
         const leasedAt = Date.now();
         const payload = await response.json() as { id?: number; text?: string; source?: ReplySource; autopilot?: AutopilotDelivery };
         const replyId = payload?.id;
@@ -335,6 +442,10 @@ function install(pi: Pi): void {
             } else {
               const prefix = replyPrefix(source, choice === "answer_ask");
               const committed = await commitReply(replyId, waiter, leasedAt, controller.signal);
+              // The terminal left this session while the commit was in flight; sendUserMessage would now
+              // reach whatever session replaced it. The hub may hold the commit even when the request was cut
+              // off, and would then record the reply as delivered, so it is told the reply was never sent.
+              if (controller.signal.aborted) { void releaseUnsent(replyId, waiter); return; }
               if (!committed) continue;
               let sendThrew = false;
               try {
@@ -422,14 +533,49 @@ function install(pi: Pi): void {
         questionData,
         interactive,
       };
+      postInOrder(sessionId, body);
+    } catch { /* Feed failures must never affect the agent session. */ }
+  }
+
+  // The hub ends a session for good on session_end. An end therefore goes out only once every earlier post of
+  // its session has been answered or has failed, and a later post only after that end. Other posts are not held
+  // behind one another, so a hub that has stopped answering cannot build up a queue.
+  function postInOrder(sessionId: string, body: AnyRecord): void {
+    const pending = outstandingPosts.get(sessionId) ?? new Set<Promise<void>>();
+    const end = lastEndPost.get(sessionId);
+    let sent: Promise<void>;
+    if (body.kind === "session_end") {
+      sent = pending.size ? Promise.all(pending).then(() => post(body)) : post(body);
+      lastEndPost.set(sessionId, sent);
+    } else sent = end ? end.then(() => post(body)) : post(body);
+    pending.add(sent);
+    outstandingPosts.set(sessionId, pending);
+    void sent.then(() => {
+      pending.delete(sent);
+      if (!pending.size && outstandingPosts.get(sessionId) === pending) outstandingPosts.delete(sessionId);
+      if (lastEndPost.get(sessionId) === sent) lastEndPost.delete(sessionId);
+    });
+  }
+
+  // Settles once the hub has answered or the post has failed; never rejects or throws, so a failed post
+  // cannot strand the posts that wait for it.
+  function post(body: AnyRecord): Promise<void> {
+    try {
       const url = process.env.DASH_URL || DEFAULT_URL;
       // Intentionally detached from the event callback: network latency cannot hold the agent.
-      void fetch(url, {
+      return fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(2000),
-      }).catch(() => {});
+      }).then(() => {}, () => {});
+    } catch { return Promise.resolve(); }
+  }
+
+  // The terminal is already on another session, so its cwd and title no longer describe this one.
+  function emitDetachedEnd(sessionId: string): void {
+    try {
+      postInOrder(sessionId, { host, harness: "omp", sessionId, kind: "session_end", accountAlias: process.env.DASH_ACCOUNT_ALIAS, interactive: true });
     } catch { /* Feed failures must never affect the agent session. */ }
   }
   pi.on("tool_call", (event, ctx) => checkFence(event, ctx).catch(() => ({
@@ -437,7 +583,7 @@ function install(pi: Pi): void {
   })));
   pi.on("tool_execution_start", (event, ctx) => {
     try {
-      const sid = rememberContext(event, ctx);
+      const sid = track(event, ctx);
       if (event?.toolName !== "ask") return;
       const id = String(event.toolCallId || "");
       let identity: string | undefined;
@@ -462,7 +608,7 @@ function install(pi: Pi): void {
 
   pi.on("tool_execution_end", (event, ctx) => {
     try {
-      const sid = rememberContext(event, ctx);
+      const sid = track(event, ctx);
       const id = String(event?.toolCallId || "");
       const callKey = `${sid}:${id}`;
       if (event?.toolName === "ask" && (!id || seenQuestions.has(callKey))) {
@@ -479,28 +625,50 @@ function install(pi: Pi): void {
     try {
       emit("session_start", event, ctx);
       const id = rememberContext(event, ctx);
-      if (isInteractive(ctx)) {
-        startReplyLoop(id);
-        startHeartbeat(id);
-      }
+      const previous = attachedId;
+      if (attach(id, ctx) && previous) emitDetachedEnd(previous);
     } catch { /* Never escape OMP callbacks. */ }
+  });
+
+  pi.on("session_switch", (event, ctx) => {
+    try { switchSession(event, ctx, event?.reason === "resume" || event?.reason === "fork" ? event.reason : undefined); }
+    catch { /* Never escape OMP callbacks. */ }
+  });
+
+  pi.on("session_branch", (event, ctx) => {
+    try { switchSession(event, ctx, "fork"); }
+    catch { /* Never escape OMP callbacks. */ }
   });
 
   pi.on("input", (event, ctx) => {
     try {
-      rememberContext(event, ctx);
+      const id = track(event, ctx);
+      deferredPrompts.delete(id);
       if (event?.source === "interactive" && typeof event.text === "string") {
-        const id = getSessionId(event, ctx);
         for (const key of seenResponses) if (key.startsWith(`${id}:`)) seenResponses.delete(key);
-        emit("prompt", event, ctx, event.text);
+        // OMP raises this event before it decides whether a slash, shell or Python line starts a turn.
+        // From an idle session such a line counts as a prompt only once a turn really starts.
+        // A continuation that is already scheduled starts the next turn, so a line typed meanwhile gets no credit.
+        if (/^[/!$]/.test(event.text) && safeIdle(ctx)) {
+          if (!continuing.has(id)) deferredPrompts.set(id, { text: event.text, at: monotonicNowMs() });
+        } else emit("prompt", event, ctx, event.text);
       }
     } catch { /* Never escape OMP callbacks. */ }
   });
 
+  pi.on("agent_start", (event, ctx) => {
+    try {
+      const id = track(event, ctx);
+      continuing.delete(id);
+      const deferred = deferredPrompts.get(id);
+      deferredPrompts.delete(id);
+      if (deferred && monotonicNowMs() - deferred.at <= DEFERRED_PROMPT_MS) emit("prompt", event, ctx, deferred.text);
+    } catch { /* Never escape OMP callbacks. */ }
+  });
 
   pi.on("tool_approval_requested", (event, ctx) => {
     try {
-      const sid = rememberContext(event, ctx);
+      const sid = track(event, ctx);
       approvals.set(sid, (approvals.get(sid) || 0) + 1);
       emit("permission", event, ctx, undefined, typeof event?.toolName === "string" ? event.toolName : undefined);
     }
@@ -509,7 +677,7 @@ function install(pi: Pi): void {
 
   pi.on("tool_approval_resolved", (event, ctx) => {
     try {
-      const sid = rememberContext(event, ctx);
+      const sid = track(event, ctx);
       approvals.set(sid, Math.max(0, (approvals.get(sid) || 0) - 1));
       emit("question_answered", event, ctx);
     } catch { /* Never escape OMP callbacks. */ }
@@ -533,28 +701,23 @@ function install(pi: Pi): void {
 
   pi.on("agent_end", (event, ctx) => {
     try {
-      rememberContext(event, ctx);
-      if (event?.willContinue === true) return;
+      const id = track(event, ctx);
+      if (event?.willContinue === true) { continuing.add(id); return; }
+      continuing.delete(id);
       response(event, ctx, event?.messages);
     } catch { /* Never escape OMP callbacks. */ }
   });
 
   pi.on("session_stop", (event, ctx) => {
-    try { rememberContext(event, ctx); response(event, ctx, event?.last_assistant_message ? [event.last_assistant_message] : event?.messages); }
+    try { track(event, ctx); response(event, ctx, event?.last_assistant_message ? [event.last_assistant_message] : event?.messages); }
     catch { /* Never escape OMP callbacks. */ }
   });
 
   pi.on("session_shutdown", (event, ctx) => {
     try {
       const id = rememberContext(event, ctx);
-      loops.get(id)?.abort();
-      loops.delete(id);
-      clearInterval(heartbeats.get(id));
-      heartbeats.delete(id);
-      askPending.delete(id);
-      questionIdentityBySession.delete(id);
-      approvals.delete(id);
-      ctxBySession.delete(id);
+      detach(id);
+      if (id === attachedId) attachedId = "";
       emit("session_end", event, ctx);
       fenceBySession.delete(id);
     } catch { /* Never escape OMP callbacks. */ }

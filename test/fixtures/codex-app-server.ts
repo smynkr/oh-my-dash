@@ -31,6 +31,7 @@ type FixtureConfig = {
   crashFirstLaunch?: boolean;
   crashDelayMs?: number;
   failAfterInitialSync?: string[];
+  endlessArchivedPages?: boolean;
 };
 
 const codeHome = process.env.CODEX_HOME;
@@ -109,7 +110,9 @@ lines.on("line", line => {
       }
       return;
     case "thread/list":
-      result = { data: params.archived === true ? [] : threadIds.map(id => currentThread("list", id)) };
+      result = params.archived === true
+        ? { data: [], ...(config.endlessArchivedPages ? { nextCursor: "more" } : {}) }
+        : { data: threadIds.map(id => currentThread("list", id)) };
       break;
     case "thread/loaded/list": {
       const loadedResult = { data: [...loadedThreads] };

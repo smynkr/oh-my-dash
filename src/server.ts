@@ -216,6 +216,7 @@ export function createDashServer(options: ServerOptions = {}) {
   };
   let malformed = 0;
   let rejected = 0;
+  let ingestFailed = 0;
   const lastRemoteLiveness = new Map<string, number>();
   const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
@@ -278,12 +279,26 @@ export function createDashServer(options: ServerOptions = {}) {
   const heartbeat = setInterval(() => {
     for (const client of [...clients]) try { client.enqueue(encoder.encode(": heartbeat\n\n")); } catch { clients.delete(client); }
   }, 8_000);
-  const errors = new Set<string>();
+  // Failures by area and error class, for /healthz. Messages are never kept: they can carry paths or session text.
+  const errors = new Map<string, { count: number; lastAt: number }>();
+  const errorToken = (value: unknown) => String(value).replace(/[^\w.-]/g, "_").slice(0, 48);
   const reportError = (area: string, error: unknown) => {
-    const code = error instanceof Error ? `${error.name}:${(error as NodeJS.ErrnoException).code ?? "unknown"}` : typeof error;
-    const key = `${area}:${code}`;
-    if (!errors.has(key)) { errors.add(key); console.error(`dash ${area}: ${code}`); }
+    const failure = error as { code?: unknown; signal?: unknown } | null;
+    // A command killed on timeout has no exit code, only the signal that ended it.
+    const code = error instanceof Error
+      ? `${errorToken(error.name)}:${errorToken(failure?.code ?? failure?.signal ?? "unknown")}` : typeof error;
+    const named = `${area}:${code}`;
+    const key = errors.has(named) || errors.size < 100 ? named : "other";
+    const count = (errors.get(key)?.count ?? 0) + 1;
+    errors.set(key, { count, lastAt: now() });
+    // Log the first occurrence and then each doubling: a repeating failure stays visible without flooding the log.
+    if ((count & (count - 1)) === 0) console.error(`dash ${area}: ${code}${count > 1 ? ` (x${count})` : ""}`);
   };
+  const errorCounts = () => Object.fromEntries([...errors].map(([key, seen]) =>
+    [key, { count: seen.count, lastAgoSec: Math.max(0, Math.floor((now() - seen.lastAt) / 1000)) }]));
+  // Storage conditions that clear without the event changing: another writer, a full disk, an I/O fault.
+  const transientStorage = (error: Error) =>
+    /^SQLITE_(?:BUSY|LOCKED|FULL|IOERR|NOMEM|CANTOPEN|READONLY)/.test(String((error as NodeJS.ErrnoException).code));
   const ttl = Number(process.env.DASH_REPLY_TTL_MIN);
   const ttlMin = Number.isInteger(ttl) && ttl >= 1 && ttl <= 1440 ? ttl : 15;
   const emitReply = (reply: { id: number; sessionKey: string; source: string }, state: string) => {
@@ -462,7 +477,9 @@ export function createDashServer(options: ServerOptions = {}) {
         }
       }
     } catch (error) { reportError("claude liveness", error); }
-    for (const dto of db.sweepDeadClaude(localHost())) send(dto);
+    // Each sweep stands alone: a failed write must neither skip the other harnesses nor reject this pass.
+    try { for (const dto of db.sweepDeadClaude(localHost())) send(dto); }
+    catch (error) { reportError("claude sweep", error); }
     try {
       const omp = await (options.pollOmp ?? pollOmpPresence)();
       if (Array.isArray(omp)) {
@@ -471,7 +488,8 @@ export function createDashServer(options: ServerOptions = {}) {
         for (const dto of db.markLiveness("omp", omp, localHost(), now())) send(dto);
       }
     } catch (error) { reportError("omp liveness", error); }
-    for (const dto of db.sweepStaleOmp(now())) send(dto);
+    try { for (const dto of db.sweepStaleOmp(now())) send(dto); }
+    catch (error) { reportError("omp sweep", error); }
     const defaultPollAgy = options.pollClaude || options.pollOmp ? async () => null : pollAgySessions;
     try {
       const agy = await (options.pollAgy ?? defaultPollAgy)();
@@ -766,7 +784,7 @@ export function createDashServer(options: ServerOptions = {}) {
         const codexControl = !!reply?.codexAction;
         if (path === "/reply/ack" && (codexControl
           ? (body.outcome !== "accepted" && body.outcome !== "unsupported" && body.outcome !== "failed" && body.outcome !== "unknown")
-          : (body.outcome !== "sent" && body.outcome !== "deferred"))) return json({ error: "bad request" }, 400);
+          : (body.outcome !== "sent" && body.outcome !== "deferred" && body.outcome !== "unsent"))) return json({ error: "bad request" }, 400);
         if (codexControl && (!codexEnabled || typeof body.target !== "string" || body.target !== reply!.sessionKey ||
           (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 128))))
           return json({ error: "bad request" }, 400);
@@ -781,6 +799,8 @@ export function createDashServer(options: ServerOptions = {}) {
             (reply && !reply.sessionKey.startsWith(`${label}|`)))) return json({ error: "forbidden" }, 403);
         const leasePeer = listener === "loopback" ? "loopback" : peer;
         const isAgy = !!reply && reply.sessionKey.split("|")[1] === "agy";
+        // Only the OMP extension can leave a session between its commit and its send.
+        if (path === "/reply/ack" && isAgy && body.outcome === "unsent") return json({ error: "bad request" }, 400);
         if (path === "/reply/commit") return (codexControl
           ? replies.commitCodex(Number(body.id), body.waiter, body.target as string, leasePeer)
           : isAgy
@@ -792,7 +812,7 @@ export function createDashServer(options: ServerOptions = {}) {
             body.target as string, typeof body.reason === "string" ? body.reason : undefined, leasePeer)
           : isAgy
             ? replies.ackAgy(Number(body.id), body.waiter, body.outcome as "sent" | "deferred", leasePeer)
-            : replies.ackOmp(Number(body.id), body.waiter, body.outcome as "sent" | "deferred", leasePeer))
+            : replies.ackOmp(Number(body.id), body.waiter, body.outcome as "sent" | "deferred" | "unsent", leasePeer))
           ? json({ ok: true }) : json({ error: "not found" }, 404);
       }
       return json({ error: "not found" }, 404);
@@ -814,11 +834,14 @@ export function createDashServer(options: ServerOptions = {}) {
               Object.keys(body as object).length !== 1) { malformed++; return ack(); }
           if (listener === "loopback" ? !loopbackHostLabels.has(host) : host === localHost()) { rejected++; return ack(); }
           const acceptedAt = now();
-          const changed = db.recordOmpHeartbeat(host, sessionId, acceptedAt);
+          // Optional and in a header: the body stays the single-key shape that every hub version accepts.
+          const claim = request.headers.get("X-Dash-Activity");
+          const changed = db.recordOmpHeartbeat(host, sessionId, acceptedAt, claim === "busy" || claim === "idle" ? claim : undefined);
           db.recordSourceReport(host, acceptedAt, true);
           if (listener === "tailnet") lastRemoteLiveness.set(host, acceptedAt);
           emitSources();
-          if (changed) emitSession(changed);
+          if (changed?.statusChanged) send(changed.session);
+          else if (changed) emitSession(changed.session);
           return ack();
         }
         if (path === "/ingest/liveness/claude" || path === "/ingest/liveness/agy") {
@@ -873,15 +896,25 @@ export function createDashServer(options: ServerOptions = {}) {
           path.endsWith("codex") ? normalizeCodex(body, request.headers, receivedAt) : normalizeOmp(body, receivedAt);
         if (event) {
           const dto = db.applyEvent(event, eventId ?? undefined, receivedAt);
-          db.recordSourceReport(event.host, receivedAt);
-          emitSources();
+          // The event is stored. Failing to note which host reported it must not cost it its broadcast and alerts.
+          try { db.recordSourceReport(event.host, receivedAt); emitSources(); }
+          catch (error) { reportError("source report", error); }
           send(dto, event.kind);
           if (event.kind === "response" && event.harness !== "codex") extraction?.schedule(dto.key, dto.turnSeq);
         } else malformed++;
-      } catch (error) { malformed++; reportError("ingest", error); }
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== "SQLiteError") { malformed++; reportError("ingest", error); return ack(); }
+        // A well-formed post that could not be stored is a storage failure, not a malformed request. An event
+        // post says so when retrying can help: the Codex forwarder keeps the event and resends it under the same
+        // id, which applyEvent applies once. The other senders ignore the status, and liveness is sent again anyway.
+        ingestFailed++;
+        reportError("ingest store", error);
+        if (!path.startsWith("/ingest/liveness/") && transientStorage(error)) return json({ error: "unavailable" }, 503);
+      }
       return ack();
     }
-    if (request.method === "GET" && path === "/healthz") return json({ ok:true,sessions:db.countSessions(),rejected,
+    if (request.method === "GET" && path === "/healthz") try { return json({ ok:true,sessions:db.countSessions(),rejected,
+      malformed,ingestFailed,errors:errorCounts(),
       uptimeSec:Math.floor((now()-started)/1000),tailnetPort:tailnetServer?.port ?? null,
       remoteHosts:Object.fromEntries([...lastRemoteLiveness].map(([h,ts]) => [h,Math.floor((now()-ts)/1000)])),
       telegram:telegram?.health() ?? { state:"disabled",mode:"input",paired:false,queued:0,sent:0,dropped:0 },
@@ -891,7 +924,13 @@ export function createDashServer(options: ServerOptions = {}) {
         dialogMetrics:autopilotDialogs.metrics(),activeGoals:autopilotStore.listGoals("active",500).length,
         unreviewed:autopilotStore.unreviewedDecisionCount(),metrics:autopilotController?.metrics() ?? null},
       ...(replies ? { ideas:{open:db.openIdeaCount()} } : {}),
-      replies:replies?.health() ?? { enabled:false } });
+      replies:replies?.health() ?? { enabled:false } }); }
+    catch (error) {
+      // Health reads the database. When that fails, answer with the counters instead of an empty 500.
+      reportError("health", error);
+      return json({ ok:false,rejected,malformed,ingestFailed,errors:errorCounts(),
+        uptimeSec:Math.floor((now()-started)/1000) }, 503);
+    }
     if (request.method === "GET" && consolePreferencesRoute) {
       try { return json(getConsolePreferences(db)); }
       catch (error) {
@@ -1481,7 +1520,9 @@ export function createDashServer(options: ServerOptions = {}) {
   telegram?.start();
   if (decisionsEnabled) for (const id of db.resumablePending(now())) void extraction?.run(id);
   if (options.backfill !== false) void runBackfill();
-  if (options.liveness !== false) { void runLiveness(); livenessTimer = setInterval(() => void runLiveness(), 15_000); }
+  // Bun exits on an unhandled rejection, so a failed pass is reported here and the next one still runs.
+  const livenessTick = () => void runLiveness().catch(error => reportError("liveness", error));
+  if (options.liveness !== false) { livenessTick(); livenessTimer = setInterval(livenessTick, 15_000); }
   const pruneAutopilot = () => {
     try { autopilotStore.pruneDecisions(now()); }
     catch (error) { reportError("autopilot retention",error); }
@@ -1492,6 +1533,7 @@ export function createDashServer(options: ServerOptions = {}) {
     server, tailnetServer, db, runBackfill, runLiveness,
     get malformedCount() { return malformed; },
     get rejectedCount() { return rejected; },
+    get ingestFailedCount() { return ingestFailed; },
     close() {
       autopilotController?.close(); extraction?.close(); telegram?.close(); replies?.close(); autopilotJudge?.close();
       clearInterval(heartbeat);

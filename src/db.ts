@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, basename, join } from "node:path";
 import type { AskQuestion, NormalizedEvent, Harness, PendingQuestion, CodexAction, CodexControlInfo } from "./normalize.ts";
 import { clip, describePrompt, sessionKey, normalizeQuestions } from "./normalize.ts";
-import { reduceLiveness, reduceState, type SessionState, type Status } from "./state.ts";
+import { reduceLiveness, reduceOmpActivity, reduceState, type SessionState, type Status } from "./state.ts";
 import type { BackfillSession } from "./backfill.ts";
 import type { LivenessRecord } from "./liveness.ts";
 import { resolveProject, ruleErrors, SEED_PROJECT_RULES, type ProjectRule } from "./projects.ts";
@@ -794,6 +794,14 @@ export class DashDB {
       const terminalState = outcome === "accepted" ? "delivered" : outcome === "unknown" ? "expired" : "cancelled";
       return this.finishReply(row, terminalState, now, cancelReason, true, status,
         outcome === "accepted" ? null : reason ?? null);
+    })();
+  }
+  /** The client vouches that it never injected this reply, committed or not: it is cancelled, not assumed delivered. */
+  cancelUnsentReply(id: number, now: number): Reply | undefined {
+    return this.sqlite.transaction(() => {
+      const row = this.sqlite.query("SELECT * FROM replies WHERE id=?").get(id) as Row | null;
+      if (!row || row.state !== "leased") return undefined;
+      return this.finishReply(row,"cancelled",now,"not_sent",true);
     })();
   }
   deferReply(id: number, _now: number): Reply | undefined {
@@ -1757,12 +1765,20 @@ export class DashDB {
       WHERE key=? AND harness='omp' AND interactive=1 AND (status!='ended' OR omp_stale_status IS NOT NULL)`)
       .run(now, key).changes === 1;
   }
-  recordOmpHeartbeat(host: string, sessionId: string, now: number): SessionDTO | null {
+  // Returns the session when the heartbeat changed what the console shows: presence, or a repaired status.
+  recordOmpHeartbeat(host: string, sessionId: string, now: number, activity?: "busy" | "idle"):
+    { session: SessionDTO; statusChanged: boolean } | null {
     const key = `${host}|omp|${sessionId}`;
     const prior = this.sqlite.query("SELECT alive FROM sessions WHERE key=?").get(key) as Row | null;
     if (!prior) this.ensure({ host, harness: "omp", sessionId, ts: now, interactive: true });
-    if (!this.refreshOmpPresence(key, now) || prior?.alive) return null;
-    return this.getSession(key);
+    if (!this.refreshOmpPresence(key, now)) return null;
+    const row = this.sqlite.query("SELECT status,last_hook_event_ts,last_liveness_status FROM sessions WHERE key=?").get(key) as Row;
+    const status = reduceOmpActivity(row.status as Status, activity, s(row.last_liveness_status), now,
+      row.last_hook_event_ts == null ? undefined : n(row.last_hook_event_ts));
+    const statusChanged = status !== row.status;
+    // Only the latest claim is kept, so that two idle reports in a row can be told from two with a gap between.
+    this.sqlite.query("UPDATE sessions SET status=?,last_liveness_status=? WHERE key=?").run(status, activity ?? null, key);
+    return statusChanged || !prior?.alive ? { session: this.getSession(key)!, statusChanged } : null;
   }
   sweepStaleOmp(now: number): SessionDTO[] {
     // Only timeouts are reversible by presence; an explicit shutdown requires a new session event.

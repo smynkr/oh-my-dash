@@ -38,13 +38,35 @@ export interface CodexIdentityHealth {
   state: "starting" | "ready" | "offline";
   loaded: number;
   version: string | null;
+  /** Consecutive sync ticks that failed or saw an incomplete thread list. */
+  syncFailures: number;
+  /** Milliseconds since the last fully successful sync tick, or null if none succeeded yet. */
+  lastSyncOkAgoMs: number | null;
 }
-export interface CodexAdapterHealth { enabled: boolean; identities: CodexIdentityHealth[] }
+export interface CodexAdapterHealth {
+  enabled: boolean;
+  /** Unsent events dropped because the forwarding queue was full. */
+  forwardEvictions: number;
+  identities: CodexIdentityHealth[];
+}
 export interface CodexAdapter {
   start(): CodexAdapter;
   waitForReady(timeoutMs?: number): Promise<void>;
   health(): CodexAdapterHealth;
   close(): void;
+}
+
+/**
+ * Status line for the source runner's log: the profiles that are not ready or whose sync is failing, and the
+ * number of dropped events. Null while every profile is healthy and nothing was dropped since `lastEvictions`.
+ */
+export function codexHealthLine(health: CodexAdapterHealth, lastEvictions = 0): string | null {
+  const unhealthy = health.identities.filter(identity => identity.state !== "ready" || identity.syncFailures > 0);
+  if (!unhealthy.length && health.forwardEvictions <= lastEvictions) return null;
+  return JSON.stringify({ forwardEvictions: health.forwardEvictions, identities: unhealthy.map(identity => ({
+    accountAlias: identity.accountAlias, state: identity.state, syncFailures: identity.syncFailures,
+    lastSyncOkAgoMs: identity.lastSyncOkAgoMs,
+  })) });
 }
 
 const hostPattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -174,6 +196,13 @@ class CodexRpcTimeoutError extends CodexRpcUnknownError {
     this.name = "CodexRpcTimeoutError";
   }
 }
+// Carries a fixed, bounded `code` label so processErrorCode never falls back to a generic name.
+class CodexProcessError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "CodexProcessError";
+  }
+}
 
 type RpcId = number | string;
 type PendingRpc = { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
@@ -204,6 +233,8 @@ class CodexAppServer {
   private exited = false;
   private closing = false;
   private protocolError?: Error;
+  private stoppedAfterStdinError = false;
+  exitLabel?: string;
   userAgent = "";
 
   constructor(private readonly options: {
@@ -225,6 +256,7 @@ class CodexAppServer {
       this.options.onError?.(processErrorCode(error));
       this.failPending(this.protocolError);
       this.markExited();
+      this.stoppedAfterStdinError = true;
       try { child.kill("SIGTERM"); } catch {}
     });
     child.once("error", error => {
@@ -233,7 +265,9 @@ class CodexAppServer {
       this.failPending(this.protocolError);
       this.markExited();
     });
-    child.once("exit", () => {
+    child.once("exit", (code, signal) => {
+      // The stop sent after a stdin failure is not the cause; the stdin error was already reported.
+      if (!(this.stoppedAfterStdinError && code === null && signal === "SIGTERM")) this.exitLabel = `exit_${code ?? "none"}_${signal ?? "none"}`;
       this.failPending(this.protocolError ?? new Error("Codex app-server exited"));
       this.markExited();
     });
@@ -255,7 +289,7 @@ class CodexAppServer {
   get isExited(): boolean { return this.exited; }
 
   async request(method: string, params: Record<string, unknown>, timeoutMs = this.options.timeoutMs): Promise<unknown> {
-    if (this.exited || this.closing || !this.child?.stdin?.writable) throw new Error("Codex app-server is not running");
+    if (this.exited || this.closing || !this.child?.stdin?.writable) throw new CodexProcessError("not_running", "Codex app-server is not running");
     const id = this.nextId++;
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
@@ -266,7 +300,7 @@ class CodexAppServer {
       try { this.child!.stdin!.write(`${JSON.stringify({ method, id, params })}\n`); }
       catch {
         clearTimeout(timer); this.pending.delete(String(id));
-        rejectPromise(new Error("Codex app-server request could not be written"));
+        rejectPromise(new CodexProcessError("write_failed", "Codex app-server request could not be written"));
       }
     });
   }
@@ -340,6 +374,7 @@ class CodexAppServer {
 }
 
 function processErrorCode(error: unknown): string {
+  if (error instanceof CodexRpcUnknownError) return `${error.reason}:${error.method}`.slice(0, 80);
   const value = record(error);
   return typeof value?.code === "string" ? value.code.slice(0, 40) : "spawn_error";
 }
@@ -452,6 +487,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     pollers: new Map<string, AbortController>(),
     syncing: false,
     syncAgain: false,
+    syncFailures: 0,
+    lastSyncOkAt: undefined as number | undefined,
   }));
   const maxConcurrentControlWaiters = 64;
   type ControlWaitRequest = {
@@ -536,6 +573,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
   const pendingForward = new Map<string, NormalizedEvent>();
   const sessionStartEventNamespace = randomBytes(16).toString("hex");
   let sessionStartEventSequence = 0;
+  let forwardEvictions = 0;
   const identityErrors = new Set<string>();
   let closed = false;
   const { promise: closedSignal, resolve: signalClosed } = Promise.withResolvers<void>();
@@ -599,7 +637,11 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     }
     const eventId = digest.update(JSON.stringify(event)).digest("hex");
     if (!pendingForward.has(eventId)) pendingForward.set(eventId, event);
-    if (pendingForward.size > 2_000) pendingForward.delete(pendingForward.keys().next().value!);
+    if (pendingForward.size > 2_000) {
+      pendingForward.delete(pendingForward.keys().next().value!);
+      forwardEvictions++;
+      report("codex ingest", "queue_overflow");
+    }
     void flushForward();
   };
 
@@ -745,6 +787,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     if (!hub) return;
     const waiter = randomBytes(16).toString("base64url");
     const startedAt = now();
+    // Per-poller backoff for an unreachable hub; any HTTP response resets it.
+    let transportDelay = retryDelayMs;
     while (!closed && !controller.signal.aborted && profile.app && profile.state === "ready") {
       const release = await acquireControlWait(profile, sessionId, threadId, controller);
       if (!release) return;
@@ -767,9 +811,18 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
       finally { release(); }
       if (requestFailed) {
         if (controller.signal.aborted) return;
-        await new Promise(resolvePromise => setTimeout(resolvePromise, retryDelayMs));
+        report("codex control", "poll_transport_error");
+        // Stopping the poller ends the wait at once, so a long backoff cannot hold up shutdown.
+        await new Promise<void>(resolvePromise => {
+          const finish = () => { clearTimeout(timer); controller.signal.removeEventListener("abort", finish); resolvePromise(); };
+          const timer = setTimeout(finish, transportDelay);
+          controller.signal.addEventListener("abort", finish, { once: true });
+        });
+        if (controller.signal.aborted) return;
+        transportDelay = Math.min(transportDelay * 2, 30_000);
         continue;
       }
+      transportDelay = retryDelayMs;
       if (!response) continue;
       if (response.status === 204) continue;
       if (response.status === 410) return;
@@ -825,22 +878,34 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     }
   };
 
-  const listThreads = async (app: CodexAppServer): Promise<Record<string, unknown>[]> => {
+  // A failed list for one archived flag must not hide the other list's threads; `complete` tells the caller
+  // whether absence from the output is evidence that a thread is gone.
+  const listThreads = async (app: CodexAppServer): Promise<{ threads: Record<string, unknown>[]; complete: boolean }> => {
     const output: Record<string, unknown>[] = [];
+    let complete = true;
     for (const archived of [false, true]) {
       let cursor: string | undefined;
-      for (let page = 0; page < maxThreadPages; page++) {
-        const params: Record<string, unknown> = { limit: pageLimit, archived, sourceKinds: ["cli", "vscode", "appServer"] };
-        if (cursor) params.cursor = cursor;
-        const result = record(await app.request("thread/list", params));
-        if (!result || !Array.isArray(result.data)) throw new Error("Codex thread/list returned an invalid page");
-        for (const item of result.data) { const thread = record(item); if (thread) output.push(thread); }
-        const next = string(result.nextCursor);
-        if (!next) break;
-        cursor = next;
+      try {
+        let capped = true;
+        for (let page = 0; page < maxThreadPages; page++) {
+          const params: Record<string, unknown> = { limit: pageLimit, archived, sourceKinds: ["cli", "vscode", "appServer"] };
+          if (cursor) params.cursor = cursor;
+          const result = record(await app.request("thread/list", params));
+          if (!result || !Array.isArray(result.data)) throw new CodexProcessError("invalid_page", "Codex thread/list returned an invalid page");
+          for (const item of result.data) { const thread = record(item); if (thread) output.push(thread); }
+          const next = string(result.nextCursor);
+          if (!next) { capped = false; break; }
+          cursor = next;
+        }
+        // Stopping at the page cap leaves later pages unread, so the list says nothing about threads it lacks.
+        if (capped) { complete = false; report("codex thread list", "page_cap"); }
+      } catch (error) {
+        if (app.isExited) throw error;
+        complete = false;
+        report("codex thread list", error instanceof CodexRpcError ? `rpc_${error.code ?? "unknown"}` : processErrorCode(error));
       }
     }
-    return output;
+    return { threads: output, complete };
   };
 
   const listLoaded = async (app: CodexAppServer): Promise<Set<string>> => {
@@ -848,7 +913,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     let cursor: string | undefined;
     for (let page = 0; page < maxThreadPages; page++) {
       const result = record(await app.request("thread/loaded/list", { limit: pageLimit, ...(cursor ? { cursor } : {}) }));
-      if (!result || !Array.isArray(result.data)) throw new Error("Codex thread/loaded/list returned an invalid page");
+      if (!result || !Array.isArray(result.data)) throw new CodexProcessError("invalid_page", "Codex thread/loaded/list returned an invalid page");
       for (const id of result.data) if (typeof id === "string" && threadIdPattern.test(id)) loaded.add(id);
       const next = string(result.nextCursor);
       if (!next) break;
@@ -861,7 +926,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     const result = record(await app.request("thread/turns/list", {
       threadId, limit: 5, sortDirection: "desc", itemsView: "full",
     }));
-    if (!result || !Array.isArray(result.data)) throw new Error("Codex thread/turns/list returned an invalid page");
+    if (!result || !Array.isArray(result.data)) throw new CodexProcessError("invalid_page", "Codex thread/turns/list returned an invalid page");
     return result.data.flatMap(item => { const turn = record(item); return turn ? [turn] : []; }).reverse();
   };
 
@@ -887,7 +952,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         profile.adapterOwnedGenerationByThread.delete(threadId);
       }
     }
-    const summaries = await listThreads(app);
+    const { threads: summaries, complete } = await listThreads(app);
     const seen = new Set<string>();
     const version = profile.version;
     for (const summary of summaries) {
@@ -1025,7 +1090,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
       profile.threadBySessionMetadata.set(sessionId, { source: meta.source, title: meta.title, cwd: meta.cwd });
       profile.metadataByThread.set(threadId, meta);
     }
-    for (const threadId of [...profile.sessionByThread.keys()]) {
+    for (const threadId of complete ? [...profile.sessionByThread.keys()] : []) {
       if (seen.has(threadId)) continue;
       const sessionId = profile.sessionByThread.get(threadId)!;
       profile.sessionByThread.delete(threadId);
@@ -1046,6 +1111,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
       stopPoller(profile, sessionId);
     }
     reconcilePollers(profile);
+    return complete;
   };
 
   async function syncProfile(profile: typeof profiles[number], app: CodexAppServer): Promise<void> {
@@ -1054,10 +1120,13 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     try {
       do {
         profile.syncAgain = false;
-        await syncRaw(profile, app);
+        const complete = await syncRaw(profile, app);
         await publishLiveness();
+        if (complete) { profile.syncFailures = 0; profile.lastSyncOkAt = now(); }
+        else profile.syncFailures++;
       } while (profile.syncAgain && !closed && profile.app === app && !app.isExited);
     } catch (error) {
+      if (!closed) profile.syncFailures++;
       if (!closed) throw error;
     } finally { profile.syncing = false; }
   }
@@ -1126,8 +1195,9 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         const verified160 = supports160(profile.version);
         profile.features = { turnStart: verified160, turnSteer: verified160, turnInterrupt: verified160 };
         profile.state = "ready";
-        delay = restartDelayMs;
         await syncSafely(profile, app);
+        // Only a child that survives its first sync has proved stable; one that dies earlier keeps the backoff.
+        if (!app.isExited) delay = restartDelayMs;
         const exited = app.waitForExit().then(() => "exit" as const);
         while (!closed && profile.app === app && !app.isExited) {
           const { promise: tick, resolve: resolveTick } = Promise.withResolvers<"tick">();
@@ -1137,7 +1207,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
           if (result === "exit" || app.isExited) break;
           await syncSafely(profile, app);
         }
-        if (!closed) throw new Error("Codex app-server exited");
+        if (!closed) throw new CodexProcessError(app.exitLabel ?? "exited", "Codex app-server exited");
       } catch (error) {
         profile.state = "offline";
         stopPollers(profile);
@@ -1146,7 +1216,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         profile.adapterOwnedGenerationByThread.clear();
         profile.app = undefined;
         await publishLiveness(true);
-        const code = error instanceof CodexRpcError ? `rpc_${error.code ?? "unknown"}` : processErrorCode(error);
+        // A child exit explains any request it interrupted, so its code and signal win over the request label.
+        const code = app.exitLabel ?? (error instanceof CodexRpcError ? `rpc_${error.code ?? "unknown"}` : processErrorCode(error));
         report("codex app-server", code);
       } finally {
         app.close();
@@ -1183,9 +1254,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
       throw new Error("Codex app-server identities did not become ready before the deadline");
     },
     health() {
-      return { enabled: started && !closed, identities: profiles.map(profile => ({
+      return { enabled: started && !closed, forwardEvictions, identities: profiles.map(profile => ({
         accountAlias: profile.identity.accountAlias ?? null, state: profile.state, loaded: profile.loaded.size,
-        version: profile.version ?? null,
+        version: profile.version ?? null, syncFailures: profile.syncFailures,
+        lastSyncOkAgoMs: profile.lastSyncOkAt === undefined ? null : Math.max(0, now() - profile.lastSyncOkAt),
       })) };
     },
     close() {

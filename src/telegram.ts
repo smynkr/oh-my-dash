@@ -207,7 +207,7 @@ export function createTelegram(opts: TelegramOptions) {
   let badTokenNeedsWait = false;
   let pairEpoch = 0;
   let pairing = code(), pairingExpires = now() + 600_000;
-  let sent = 0, dropped = 0, lastSendAt = -Infinity;
+  let sent = 0, dropped = 0, ambiguousSends = 0, lastSendAt = -Infinity;
   let running = false, draining = false, drainScheduled = false;
   let stopAlertTimer = () => {};
   const abort = new AbortController();
@@ -231,6 +231,25 @@ export function createTelegram(opts: TelegramOptions) {
   const questionCards = new Map<string, QuestionCard>();
   // Re-pairing can replay this question ID while an older card generation is still sending.
   const sendingQuestionCards = new Set<QuestionCard>();
+  // Session key -> pending question ID whose card send failed while the card was still live; the 60 s sweep retries it.
+  const retryQuestionCards = new Map<string, string>();
+  const questionRetryLimit = 10;
+  // `${question id}:${question index}` → pages of that question already in the chat, and the destination they were sent for.
+  const questionParts = new Map<string, { parts: number; chatId: Destination["chatId"]; threadId: Destination["threadId"] }>();
+  // Question id → failed send attempts.
+  const questionRetries = new Map<string, number>();
+  // Question ids with an ambiguous send. The card may already be in the chat, so no later event or sweep sends it again.
+  const ambiguousQuestions = new Set<string>();
+  const forgetQuestionProgress = (id: string) => {
+    questionRetries.delete(id);
+    ambiguousQuestions.delete(id);
+    for (const key of [...questionParts.keys()]) if (key.startsWith(`${id}:`)) questionParts.delete(key);
+  };
+  // Keeps the progress maps bounded by dropping the oldest entry.
+  const rememberQuestion = <V>(map: Map<string, V>, key: string, value: V) => {
+    map.set(key, value);
+    if (map.size > 500) map.delete(map.keys().next().value!);
+  };
   const editingAlerts = new Set<AlertMessage>();
   for (const saved of db.pendingAlertUpdates(now())) {
     try {
@@ -332,19 +351,19 @@ export function createTelegram(opts: TelegramOptions) {
     pairEpoch++;
     for (const card of [...questionCards.values()]) invalidateQuestionCard(card);
     for (const message of db.telegramQuestionMessages()) clearTelegramQuestionMessage(message);
-    questionCards.clear();
+    questionCards.clear(); retryQuestionCards.clear(); questionParts.clear(); questionRetries.clear(); ambiguousQuestions.clear();
     chatId = userId = undefined; queue.length = 0; muted.clear(); ids.clear(); statusMaps.clear();
     alertMessages.clear(); db.clearAlertUpdates(); db.expireLiveCards();
     pairing = code(); pairingExpires = now() + 600_000;
     if (token && state !== "webhook_conflict" && state !== "poll_conflict") state = "unpaired";
   };
-  const health = () => ({ state, mode, paired: paired(), queued: queue.length, sent, dropped });
+  const health = () => ({ state, mode, paired: paired(), queued: queue.length, sent, dropped, ambiguous: ambiguousSends });
   const info = (loopback: boolean) => ({ state, mode, paired: paired(), botUsername, pairingCode: loopback && !paired() && state !== "disabled" ? (refreshPairing(), pairing) : null });
 
   class ApiError extends Error {
     readonly code: string;
-    constructor(readonly status: number, readonly retryAfter = 0, readonly unchanged = false) {
-      super(); this.name = "TelegramApiError"; this.code = `TG_HTTP_${status}`;
+    constructor(readonly status: number, readonly retryAfter = 0, readonly unchanged = false, readonly ambiguous = false) {
+      super(); this.name = "TelegramApiError"; this.code = ambiguous ? "TG_BODY_UNREADABLE" : `TG_HTTP_${status}`;
     }
   }
   const call = async <T>(method: string, body: Record<string, unknown>): Promise<T> => {
@@ -354,8 +373,12 @@ export function createTelegram(opts: TelegramOptions) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       signal: AbortSignal.any([abort.signal, timeout]),
     });
-    let payload: ApiResponse<T> | undefined;
-    try { payload = await response.json() as ApiResponse<T>; } catch {}
+    let payload: ApiResponse<T> | undefined, readable = true;
+    try { payload = await response.json() as ApiResponse<T>; } catch { readable = false; }
+    // Telegram always answers with an object carrying a boolean `ok`.
+    if (!payload || typeof payload !== "object" || typeof payload.ok !== "boolean") { payload = undefined; readable = false; }
+    // A 200 whose body is unreadable may already have been applied by Telegram, so a send must not retry it.
+    if (response.ok && !readable) throw new ApiError(response.status, 0, false, true);
     if (!response.ok || !payload?.ok) throw new ApiError(payload?.error_code ?? response.status ?? 500,
       Number(payload?.parameters?.retry_after ?? 0), payload?.description?.startsWith("Bad Request: message is not modified") === true);
     return payload.result as T;
@@ -367,8 +390,11 @@ export function createTelegram(opts: TelegramOptions) {
       ...(keyboard ? { reply_markup: keyboard } : {}), ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       ...(disableNotification ? { disable_notification: true } : {}) });
   const validRecipient = (destination: Destination, epoch: number) => running && paired() && epoch === pairEpoch && !!destination.chatId;
+  // ambiguous: a 200 that could not be read, so Telegram may hold the message and it is neither sent nor lost.
+  // dropped: the send was counted in dropped.
+  type SendOutcome = { ambiguous?: boolean; dropped?: boolean };
   const sendAtDestination = async (destination: Destination, epoch: number, text: string, keyboard?: Record<string, unknown>, replyTo?: number,
-    editId?: number, disableNotification = false, canSend?: () => boolean): Promise<SentMessage | undefined> => {
+    editId?: number, disableNotification = false, canSend?: () => boolean, outcome?: SendOutcome): Promise<SentMessage | undefined> => {
     // Do not update historical DM content after switching to group-only topic mode.
     if (editId && topicsEnabled && destination.chatId === chatId) return;
     for (let attempt = 0; attempt <= 3 && validRecipient(destination, epoch) && (!canSend || canSend()); attempt++) {
@@ -388,6 +414,10 @@ export function createTelegram(opts: TelegramOptions) {
         if (editId && error instanceof ApiError && error.unchanged) {
           return { chatId: destination.chatId, threadId: destination.threadId, messageId: editId };
         }
+        if (!editId && error instanceof ApiError && error.ambiguous) {
+          // Not retried: a second sendMessage could duplicate a message Telegram already accepted.
+          ambiguousSends++; if (outcome) outcome.ambiguous = true; report("telegram send ambiguous", error); return;
+        }
         if (editId && (status === 400 || status === 403)) throw error;
         if (status === 401 || status === 404) {
           state = "bad_token"; token = undefined; badTokenNeedsWait = true; report("telegram send", error); return;
@@ -402,25 +432,28 @@ export function createTelegram(opts: TelegramOptions) {
     }
   };
   const sendWithFallback = async (destination: Destination | null, epoch: number, text: string, keyboard?: Record<string, unknown>, replyTo?: number,
-    disableNotification = false, canSend?: () => boolean): Promise<SentMessage | undefined> => {
+    disableNotification = false, canSend?: () => boolean, outcome: SendOutcome = {}): Promise<SentMessage | undefined> => {
     if (!destination || !validRecipient(destination, epoch) || canSend && !canSend()) return;
-    const sentAt = await sendAtDestination(destination, epoch, text, keyboard, replyTo, undefined, disableNotification, canSend);
+    const sentAt = await sendAtDestination(destination, epoch, text, keyboard, replyTo, undefined, disableNotification, canSend, outcome);
     if (sentAt) return sentAt;
+    // Telegram may already hold the message: a General copy could show it twice, and it is not known to be lost.
+    if (outcome.ambiguous) return;
     if (!running || epoch !== pairEpoch) return;
-    if (!topicsEnabled || !token || destination.chatId === chatId) { dropped++; return; }
+    if (!topicsEnabled || !token || destination.chatId === chatId) { dropped++; outcome.dropped = true; return; }
     const general = generalDestination();
     if (general && !sameDestination(general, destination)) {
-      const delivered = await sendAtDestination(general, epoch, text, keyboard, undefined, undefined, disableNotification, canSend);
+      const delivered = await sendAtDestination(general, epoch, text, keyboard, undefined, undefined, disableNotification, canSend, outcome);
       if (delivered) return delivered;
+      if (outcome.ambiguous) return;
     }
-    dropped++;
+    dropped++; outcome.dropped = true;
   };
   let sendChain: Promise<unknown> = Promise.resolve();
   const queueSend = (destination: Destination | null, text: string, keyboard?: Record<string, unknown>, replyTo?: number,
-    disableNotification = false, canSend?: () => boolean): Promise<SentMessage | undefined> => {
+    disableNotification = false, canSend?: () => boolean, outcome?: SendOutcome): Promise<SentMessage | undefined> => {
     const epoch = pairEpoch;
     const next = sendChain.then(() => !canSend || canSend()
-      ? sendWithFallback(destination, epoch, text, keyboard, replyTo, disableNotification, canSend) : undefined);
+      ? sendWithFallback(destination, epoch, text, keyboard, replyTo, disableNotification, canSend, outcome) : undefined);
     sendChain = next.catch(error => report("telegram send", error));
     return next;
   };
@@ -1029,6 +1062,7 @@ export function createTelegram(opts: TelegramOptions) {
   const invalidateQuestionCard = (card: QuestionCard) => {
     card.active = false;
     if (questionCards.get(card.id) === card) questionCards.delete(card.id);
+    forgetQuestionProgress(card.id);
     for (const message of db.telegramQuestionMessagesForQuestion(card.id)) clearTelegramQuestionMessage(message);
     card.messages.clear();
   };
@@ -1036,13 +1070,38 @@ export function createTelegram(opts: TelegramOptions) {
     `<b>${card.questions.length > 1 ? `Question ${index + 1}/${card.questions.length}` : dtoHarness(card) === "agy" ? "Antigravity question" : "Claude / OMP question"}` +
     `${parts > 1 ? ` · Part ${part + 1}/${parts}` : ""}</b>\n<pre>${escapeHtml(chunk)}</pre>`;
   const invalidateQuestionId = (id: string) => {
+    forgetQuestionProgress(id);
     const card = questionCards.get(id);
     if (card) { invalidateQuestionCard(card); return; }
     for (const message of db.telegramQuestionMessagesForQuestion(id)) clearTelegramQuestionMessage(message);
   };
+  // A failed send on a live card is parked. Its saved rows stay, so questions already delivered keep their keyboards,
+  // and the 60 s sweep's retry (questionCardFor) skips the questions already sent.
+  const parkQuestionCard = (card: QuestionCard) => {
+    card.active = false;
+    if (questionCards.get(card.id) === card) questionCards.delete(card.id);
+  };
+  const failQuestionCardSend = (card: QuestionCard, outcome: SendOutcome) => {
+    if (!questionCardCanSend(card)) { invalidateQuestionCard(card); return; }
+    parkQuestionCard(card);
+    // An ambiguous send may already be in the chat, so a retry could post the question twice.
+    if (outcome.ambiguous) {
+      ambiguousQuestions.add(card.id);
+      if (ambiguousQuestions.size > 500) ambiguousQuestions.delete(ambiguousQuestions.values().next().value!);
+      return;
+    }
+    const attempts = (questionRetries.get(card.id) ?? 0) + 1;
+    rememberQuestion(questionRetries, card.id, attempts);
+    // Given up after the limit; that last failure stays counted as dropped.
+    if (attempts >= questionRetryLimit) return;
+    // Still waiting for a retry, so not lost.
+    if (outcome.dropped) dropped--;
+    retryQuestionCards.set(card.key, card.id);
+  };
   const sendQuestionCard = async (card: QuestionCard) => {
     if (sendingQuestionCards.has(card)) return;
     sendingQuestionCards.add(card);
+    retryQuestionCards.delete(card.key);
     try {
       const canSend = () => questionCardCanSend(card);
       if (!canSend()) { invalidateQuestionCard(card); return; }
@@ -1054,12 +1113,17 @@ export function createTelegram(opts: TelegramOptions) {
         if (card.messages.has(index)) continue;
         const points = [...texts[index]!], chunks: string[] = [];
         for (let offset = 0; offset < points.length; offset += 600) chunks.push(points.slice(offset, offset + 600).join(""));
+        const progressKey = `${card.id}:${index}`, progress = questionParts.get(progressKey);
+        // Pages that reached the chat on an earlier attempt are not posted again.
+        const first = progress && progress.chatId === card.destination.chatId && progress.threadId === card.destination.threadId
+          ? Math.min(progress.parts, chunks.length - 1) : 0;
         let finalMessage: SentMessage | undefined;
-        for (let part = 0; part < chunks.length && canSend(); part++) {
-          const lastPage = part === chunks.length - 1;
+        for (let part = first; part < chunks.length && canSend(); part++) {
+          const lastPage = part === chunks.length - 1, outcome: SendOutcome = {};
           finalMessage = await queueSend(card.destination, buildQuestionPage(card, index, part, chunks.length, chunks[part]!),
-            lastPage ? questionKeyboard(card, index) : undefined, undefined, false, canSend);
-          if (!finalMessage) { invalidateQuestionCard(card); return; }
+            lastPage ? questionKeyboard(card, index) : undefined, undefined, false, canSend, outcome);
+          if (!finalMessage) { failQuestionCardSend(card, outcome); return; }
+          if (!lastPage) rememberQuestion(questionParts, progressKey, { parts: part + 1, chatId: card.destination.chatId, threadId: card.destination.threadId });
         }
         if (!finalMessage) { invalidateQuestionCard(card); return; }
         const saved: TelegramQuestionMessage = {
@@ -1069,14 +1133,16 @@ export function createTelegram(opts: TelegramOptions) {
         if (!canSend()) { clearTelegramQuestionMessage(saved); invalidateQuestionCard(card); return; }
         db.rememberTelegramQuestionMessage(saved);
         card.messages.set(index, { sent: finalMessage, questionIndex: index });
+        questionParts.delete(progressKey);
       }
+      if (card.messages.size === card.questions.length) questionRetries.delete(card.id);
     } finally { sendingQuestionCards.delete(card); }
   };
   const createQuestionCard = (dto: SessionDTO) => {
     if (!replies || !isHarness(dto) || dto.status !== "needs_input" || dto.needsReason !== "question" ||
         !dto.pendingQuestion?.questions?.length || snippetChars === 0 || isMuted(dto.key)) return;
     const id = dto.pendingQuestion.id;
-    if (!/^[A-Za-z0-9_-]{8,43}$/.test(id)) return;
+    if (!/^[A-Za-z0-9_-]{8,43}$/.test(id) || ambiguousQuestions.has(id)) return;
     const destination = destinationForProject(dto.project);
     if (!destination || destinationMode(destination) === "off" || !paired() ||
         ["disabled", "webhook_conflict", "poll_conflict"].includes(state)) return;
@@ -1085,6 +1151,16 @@ export function createTelegram(opts: TelegramOptions) {
   };
   const replayPendingQuestions = () => {
     for (const dto of db.listSessions(true, true)) createQuestionCard(dto);
+  };
+  // Runs from the 60 s sweep. A key whose question is no longer pending is dropped without a send.
+  const retryQuestionCardSends = () => {
+    if (!token) return;
+    for (const [key, id] of [...retryQuestionCards]) {
+      retryQuestionCards.delete(key);
+      const dto = db.getSession(key);
+      if (dto && dto.status === "needs_input" && dto.needsReason === "question" && (dto.pendingQuestion?.id ?? dto.pendingQuestionId) === id) createQuestionCard(dto);
+      else invalidateQuestionId(id);
+    }
   };
   const restoreQuestionCards = () => {
     for (const message of db.telegramQuestionMessages()) {
@@ -1185,7 +1261,12 @@ export function createTelegram(opts: TelegramOptions) {
       if (delay) await wait(delay);
       if (!questionCardLive(card)) return;
       lastSendAt = now();
-      await call("editMessageReplyMarkup", { chat_id: message.chatId, message_id: message.messageId, reply_markup: questionKeyboard(card, index) });
+      try {
+        await call("editMessageReplyMarkup", { chat_id: message.chatId, message_id: message.messageId, reply_markup: questionKeyboard(card, index) });
+      } catch (error) {
+        // "Message is not modified" means the keyboard already shows this state, so there is nothing to report.
+        if (!(error instanceof ApiError && error.unchanged)) throw error;
+      }
     });
     sendChain = next.catch(error => report("telegram question keyboard", error));
     void next.catch(() => {});
@@ -1957,12 +2038,13 @@ export function createTelegram(opts: TelegramOptions) {
               finally { db.setSetting("telegram.offset", String(update.update_id + 1)); }
             }
             backoff = 2_000;
+            // Clear "error" only after a successful poll; the next attempt is still outstanding until then.
+            if (state === "error") state = paired() ? "ok" : "unpaired";
           } catch (error) {
             if (!running) return;
             if (error instanceof ApiError && error.status === 409) { state = "poll_conflict"; await wait(600_000); break; }
             if (error instanceof ApiError && [401, 404].includes(error.status)) { state = "bad_token"; token = undefined; badTokenNeedsWait = true; break; }
             state = "error"; report("telegram poll", error); await wait(backoff); backoff = Math.min(backoff * 2, 60_000);
-            if (running && token) state = paired() ? "ok" : "unpaired";
           }
         }
       } catch (error) {
@@ -1979,7 +2061,7 @@ export function createTelegram(opts: TelegramOptions) {
       running = true;
       if (topicsEnabled) seedUrgentEpisodes();
       failStrandedCards();
-      stopAlertTimer = setTimer(() => { sweepUrgentEpisodes(); sweepAlertUpdates(); failStrandedCards(); sweepDrafts(); }, 60_000);
+      stopAlertTimer = setTimer(() => { sweepUrgentEpisodes(); sweepAlertUpdates(); failStrandedCards(); sweepDrafts(); retryQuestionCardSends(); }, 60_000);
       void run();
     },
     close() { running = false; stopAlertTimer(); stopAlertTimer = () => {}; abort.abort(); queue.length = 0; token = undefined; suggestionEditPrompts.clear(); },

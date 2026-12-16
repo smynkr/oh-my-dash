@@ -548,6 +548,90 @@ describe("reply broker", () => {
     } finally { f.close(); }
   });
 
+  test("a committed reply the terminal reports as never sent is cancelled, not recorded delivered when its lease runs out", async () => {
+    // Without the report, a committed lease that runs out is recorded as delivered.
+    const silent = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const item = silent.submit("hello", "web");
+      expect((await silent.broker.waitOmp(silent.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      expect(silent.broker.commitOmp(item.id, waiter)).toBe(true);
+      silent.clock.now += 60_001;
+      silent.sweep();
+      expect(silent.db.getReply(item.id)?.state).toBe("delivered");
+      expect(silent.outcomes).toEqual(["delivered"]);
+    } finally { silent.close(); }
+
+    const f = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const item = f.submit("hello", "web");
+      expect((await f.broker.waitOmp(f.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      expect(f.broker.commitOmp(item.id, waiter)).toBe(true);
+      expect(f.broker.ackOmp(item.id, "wrongwaiter", "unsent")).toBe(false);
+      expect(f.broker.ackOmp(item.id, waiter, "unsent", "192.0.2.10")).toBe(false);
+      expect(f.db.getReply(item.id)?.state).toBe("leased");
+      expect(f.broker.ackOmp(item.id, waiter, "unsent")).toBe(true);
+      expect(f.broker.ackOmp(item.id, waiter, "unsent")).toBe(true);
+      expect(f.db.getReply(item.id)).toMatchObject({ state: "cancelled", cancelReason: "not_sent", text: "" });
+      expect(f.outcomes).toEqual(["cancelled"]);
+      // The cancellation stands: a late "sent" is refused and the lease running out changes nothing.
+      expect(f.broker.ackOmp(item.id, waiter, "sent")).toBe(false);
+      f.clock.now += 60_001;
+      f.sweep();
+      expect(f.db.getReply(item.id)).toMatchObject({ state: "cancelled", cancelReason: "not_sent" });
+      expect(f.outcomes).toEqual(["cancelled"]);
+      expect(f.db.sqlite.query("SELECT outcome FROM reply_audit WHERE reply_id=?").get(item.id)).toEqual({ outcome: "cancelled:not_sent" });
+    } finally { f.close(); }
+  });
+
+  test("a never-sent report also cancels a lease the hub had not committed, and accepts one the session's end already cancelled", async () => {
+    const f = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const item = f.submit("hello", "web");
+      expect((await f.broker.waitOmp(f.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      expect(f.broker.ackOmp(item.id, waiter, "unsent")).toBe(true);
+      expect(f.db.getReply(item.id)).toMatchObject({ state: "cancelled", cancelReason: "not_sent", text: "" });
+      expect(f.outcomes).toEqual(["cancelled"]);
+    } finally { f.close(); }
+
+    const ended = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const item = ended.submit("hello", "web");
+      expect((await ended.broker.waitOmp(ended.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      // The terminal posts the session's end before its report; the end cancels the uncommitted lease first.
+      ended.broker.observe(ended.event("session_end"));
+      expect(ended.db.getReply(item.id)).toMatchObject({ state: "cancelled", cancelReason: "ended" });
+      expect(ended.broker.ackOmp(item.id, waiter, "unsent")).toBe(true);
+      expect(ended.db.getReply(item.id)).toMatchObject({ state: "cancelled", cancelReason: "ended" });
+      expect(ended.outcomes).toEqual(["cancelled"]);
+    } finally { ended.close(); }
+
+    // A reply that was delivered, or is still queued, is not reported as released.
+    const delivered = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const item = delivered.submit("hello", "web");
+      expect((await delivered.broker.waitOmp(delivered.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      expect(delivered.broker.commitOmp(item.id, waiter)).toBe(true);
+      expect(delivered.broker.ackOmp(item.id, waiter, "sent")).toBe(true);
+      expect(delivered.broker.ackOmp(item.id, waiter, "unsent")).toBe(false);
+      const queued = delivered.submit("again", "web");
+      expect(delivered.broker.ackOmp(queued.id, waiter, "unsent")).toBe(false);
+      expect(delivered.db.getReply(item.id)?.state).toBe("delivered");
+      expect(delivered.db.getReply(queued.id)?.state).toBe("queued");
+    } finally { delivered.close(); }
+  });
+
+  test("a never-sent new message goes back to Ideas instead of being lost", async () => {
+    const f = fixture("omp", "your_turn", undefined, 120_000);
+    try {
+      const result = f.broker.submit({ key: f.key, text: "synthetic message for later", source: "web", actor: "web:loopback", kind: "message" }) as { replyId: number };
+      expect((await f.broker.waitOmp(f.key, waiter, 1, 100, undefined, true)).status).toBe(200);
+      expect(f.broker.commitOmp(result.replyId, waiter)).toBe(true);
+      expect(f.broker.ackOmp(result.replyId, waiter, "unsent")).toBe(true);
+      expect(f.db.getReply(result.replyId)).toMatchObject({ state: "cancelled", cancelReason: "not_sent", text: "" });
+      expect(f.db.listIdeas().map(idea => [idea.text, idea.origin])).toEqual([["synthetic message for later", "undelivered"]]);
+    } finally { f.close(); }
+  });
+
   test("uncommitted capable leases requeue on timeout, including after broker restart; legacy leases deliver", async () => {
     const f = fixture("omp", "your_turn", undefined, 120_000);
     try {
