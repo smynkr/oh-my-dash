@@ -185,7 +185,7 @@ In the dashboard, **Edit identity** saves a session name and an account alias. O
 curl -fsS http://127.0.0.1:4777/healthz
 ```
 
-`errors` counts the failures the collector has caught since it started. Each key is `area:ErrorName:code`, for example `ingest store:SQLiteError:SQLITE_BUSY` or `claude liveness:Error:SIGTERM` (a probe killed on timeout), with a `count` and `lastAgoSec`. Error messages are never included, because they can carry paths or session text. The log gets one line for the first occurrence of a key and one more each time its count doubles. A steadily rising count means that part of the collector is failing on every attempt.
+`errors` counts the failures the collector has caught since it started. Each key is `area:ErrorName:code`, for example `ingest store:SQLiteError:SQLITE_BUSY` or `claude liveness:Error:SIGTERM` (a probe killed on timeout), with a `count` and `lastAgoSec`. At most 100 distinct error keys are kept; any further key is counted under `other`. Error messages are never included, because they can carry paths or session text. The log gets one line for the first occurrence of a key and one more each time its count doubles. A steadily rising count means that part of the collector is failing on every attempt.
 
 When the database cannot store an event (it is locked by another process, the disk is full, or it reports an I/O error), an event post to `/ingest/claude`, `/ingest/agy`, `/ingest/omp` or `/ingest/codex` returns `503` with `{ "error": "unavailable" }` and `ingestFailed` goes up. The Codex adapter keeps such an event and sends it again; the hook senders do not retry, so that event is lost and the session catches up on its next event. Liveness posts are always acknowledged, because they are sent again on their own schedule. If the database cannot be read, `/healthz` itself returns `503` with `ok: false` and the counters above.
 
@@ -193,7 +193,7 @@ At startup, and on `POST /api/backfill`, the collector reads bounded tails of re
 
 **OMP terminals:** Each interactive session sends a heartbeat every 30 seconds, even with replies disabled. After more than two minutes without a heartbeat, live event, local presence or accepted reply poll for that session, the next liveness check hides it from Console and Feed. Choose **Show ended** to see it labeled **Stale**. Its output, unread state and last activity are retained. Reconnecting restores the session; a clean shutdown stays ended. A reporting machine does not keep its other sessions alive.
 
-The heartbeat and the reply poller belong to the terminal, not to the session it started with. After `/new`, `/resume`, a fork or a branch they move to the session the terminal is on now. The session it left is ended at once and returns when it is resumed; a reply still queued for it is cancelled rather than delivered into the new session. A reply the terminal had already claimed for the old session but not yet sent is reported back to the hub as not sent: it shows as cancelled instead of delivered, and a new message returns to Ideas. If the hub cannot be reached at that moment, or is older than the extension, that reply can still be recorded as delivered once its claim times out.
+The heartbeat and the reply poller belong to the terminal, not to the session it started with. After `/new`, `/resume`, a fork or a branch they move to the session the terminal is on now. The session it left is ended at once and returns when it is resumed; a reply still queued for it is cancelled rather than delivered into the new session. A reply the terminal had claimed for the old session but not yet committed is reported back as deferred: the hub puts it back in the queue and does not cancel it. A reply whose commit was already under way when the terminal left is reported as not sent: it shows as cancelled instead of delivered, and a new message returns to Ideas. After a hub restart, an unsent report is refused because the hub keeps the lease binding in memory, so that reply runs to its normal timeout, and a committed reply is then recorded as delivered. If the hub cannot be reached at that moment, or is older than the extension, that reply can still be recorded as delivered once its claim times out.
 
 Each heartbeat also says whether the agent loop is running, when that is known. The hub uses this only to repair a status that a missing event left behind:
 
@@ -213,6 +213,30 @@ Retention:
 - Pending Telegram alert edits use the seven-day alert history.
 - `dash.sqlite` holds captured conversation text. Back it up privately, as described under [Deploy updates and rollback](#deploy-updates-and-rollback).
 
+### Database snapshots
+
+The collector keeps verified copies of `dash.sqlite` in `<data dir>/snapshots/`. The directory is created with mode `700` and each file is mode `600`; a copy is owner-only from the moment it is created. A directory that already exists keeps its mode. A copy is written with `VACUUM INTO` under a temporary name, checked with `PRAGMA integrity_check`, and renamed only when the check returns `ok`. The file name holds the UTC time, for example `dash-20260101T030000Z.sqlite`.
+
+- `DASH_SNAPSHOT_HOURS` sets the interval; default `24`. `0` turns snapshots off, and a value that is not a non-negative number uses the default.
+- `DASH_SNAPSHOT_KEEP` sets how many snapshots are kept; default `7`, minimum `1`. After each successful snapshot the newest ones stay and older ones are deleted. The snapshot just written is never deleted. Other files in the directory are never touched.
+
+A snapshot holds the same private message text as `dash.sqlite`. Keep the directory private, and never copy it into a public checkout. Snapshots live on the same disk, so they protect against a bad write or a failed upgrade, not against losing the disk. Each one is about the size of the database, so the default keeps roughly seven times that size.
+
+The first snapshot is due at the first sweep after start. The due time comes from the newest file name, so a restart does not take a second snapshot while the newest one is recent. The sweep runs every 15 seconds and only compares against that cached time. While a snapshot is written and checked, the collector pauses. In a local benchmark on a synthetic 57 MB database with a 57 MB WAL, one copy and check took 114 to 138 ms over three runs. The pause grows with database size. The same occasion then runs `PRAGMA optimize` and `PRAGMA wal_checkpoint(TRUNCATE)`. Turning snapshots off turns this maintenance off too; SQLite's own automatic checkpoint still runs. A failed snapshot is retried no sooner than 10 minutes later.
+
+A snapshot stamped in the future (taken while the clock was wrong) delays the next one by one interval at most, or by 10 minutes when the interval is shorter than that. It sorts as the newest, so it is never deleted by retention and takes one of the kept places until you remove it. If such files hold every kept place, the snapshot just written is still kept, as one file more than `DASH_SNAPSHOT_KEEP`. A file whose name has the snapshot shape but an impossible date, such as month 13 or 31 February, is not treated as a snapshot: it is not counted, not used for the schedule and not deleted.
+
+`/healthz` reports the state in a `snapshot` object: `enabled`, `last` (the ISO time of the newest snapshot, or `null`) and `count` (snapshot files present). `last` and `count` describe the files on disk, so they are also reported when snapshots are turned off. They are read at start and after each snapshot attempt, not on every request. Failures appear under `errors` as `snapshot:...` or `maintenance:...`. An old snapshot that could not be deleted is reported there and stays in `count`.
+
+To restore a snapshot, use the same procedure as [Deploy updates and rollback](#deploy-updates-and-rollback), with the chosen file in place of the backup:
+
+1. Stop the collector with `launchctl bootout`, as in that section.
+2. Copy the chosen file from `<data dir>/snapshots/` over `<data dir>/dash.sqlite`.
+3. Delete `<data dir>/dash.sqlite-wal` and `<data dir>/dash.sqlite-shm`.
+4. Start the collector with `launchctl bootstrap`, then check `/healthz`.
+
+Restoring discards everything written after that snapshot.
+
 ## Optional feature flags
 
 Collector flags live in `EnvironmentVariables` in the collector plist. Codex source-runner settings listed here belong in that runner's process environment, not the collector plist. Leave flags empty unless needed. After any plist edit, run `plutil -lint`, then reload with `launchctl bootout` and `launchctl bootstrap` as above.
@@ -222,6 +246,8 @@ Collector flags live in `EnvironmentVariables` in the collector plist. Codex sou
 | `DASH_PORT` | Local loopback port; default `4777`. |
 | `DASH_DATA` | Private directory for SQLite and judge scratch data; template default is the checkout's `data/`. |
 | `DASH_BACKFILL_HOURS` | Transcript backfill window; default `12` hours. |
+| `DASH_SNAPSHOT_HOURS` | Hours between verified database snapshots in `<data dir>/snapshots/`; default `24`, `0` turns them off. See [Database snapshots](#database-snapshots). |
+| `DASH_SNAPSHOT_KEEP` | Number of database snapshots kept; default `7`, minimum `1`. |
 | `DASH_AGY_HOME` | Optional colon-separated Antigravity data roots for backfill and local liveness; defaults to `~/.gemini/antigravity-cli:~/.gemini/antigravity:~/.gemini/antigravity-ide`. |
 | `DASH_TELEGRAM=1` | Enables optional Telegram alerts. The bot token is read from the logged-in user's Keychain. |
 | `DASH_REPLIES=1` | Enables the collector's reply broker, dashboard and Telegram replies, decision cards, new messages and Ideas inbox. Codex turn controls also require this flag in the source runner. |
@@ -265,7 +291,7 @@ export DASH_CODEX_IDENTITIES='[{"accountAlias":"work","codeHome":"/absolute/path
 
 The source runner reads Codex profile and login state locally. It does not send the configured `codeHome` path or credentials as profile settings; normal thread metadata, including a thread's working-directory path when present, is forwarded to the hub. Account aliases are display labels, not authenticated identities.
 
-The runner logs to stderr with the prefix `[dash-codex]`. Each distinct problem prints once for the life of the process as `area: code`, for example `codex thread list: rpc_-32603` (one profile's thread list failed; its other threads keep syncing and no thread is removed until a complete list arrives), `codex thread list: page_cap` (a profile has more threads than the runner reads in one pass, 10,000 for each of the active and archived lists; the threads it read keep syncing and none is removed), `codex ingest: queue_overflow` (the hub was unreachable long enough that the oldest unsent events were dropped), `codex control: poll_transport_error` (the reply poll could not reach the hub; it retries with a wait that doubles up to 30 seconds) and `codex app-server: exit_<code>_<signal>` (the local app-server stopped; the runner restarts it with a wait that doubles up to 30 seconds and resets only after a restarted app-server completes its first sync). Because each of these prints only once, the runner also prints `health: {...}` once a minute while any profile is not `ready`, has failing syncs (`syncFailures`, with `lastSyncOkAgoMs` since the last complete sync) or events were dropped since the previous line (`forwardEvictions` is the running total), and a single `health: ok` when it has recovered. The lines carry profile aliases, states and counts only.
+The runner logs to stderr with the prefix `[dash-codex]`. Each distinct problem prints once for the life of the process as `area: code`, for example `codex thread list: rpc_-32603` (one profile's thread list failed; its other threads keep syncing and no thread is removed until a complete list arrives), `codex thread list: page_cap` (a profile has more threads than the runner reads in one pass, 10,000 for each of the active and archived lists; the threads it read keep syncing and none is removed), `codex ingest: queue_overflow` (the hub was unreachable long enough that the oldest unsent events were dropped), `codex control: poll_transport_error` (the reply poll could not reach the hub; it retries with a wait that doubles up to 30 seconds), `codex control: poll_http_<status>` (the hub answered with a 5xx, and the poll backs off the same way), and `codex app-server: exit_<code>_<signal>` (the local app-server stopped; the runner restarts it with a wait that doubles up to 30 seconds and resets only after a restarted app-server completes its first sync). Because each of these prints only once, the runner also prints `health: {...}` once a minute while any profile is not `ready`, has failing syncs (`syncFailures`, with `lastSyncOkAgoMs` since the last complete sync) or events were dropped since the previous line (`forwardEvictions` is the running total), or a reply poll is failing (`controlPollFailing` counts the pollers whose latest poll failed), and a single `health: ok` when it has recovered. The lines carry profile aliases, states and counts only.
 
 #### Codex control matrix
 

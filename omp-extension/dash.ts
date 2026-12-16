@@ -709,7 +709,7 @@ function install(pi: Pi): void {
   });
 
   pi.on("session_stop", (event, ctx) => {
-    try { track(event, ctx); response(event, ctx, event?.last_assistant_message ? [event.last_assistant_message] : event?.messages); }
+    try { const id = track(event, ctx); continuing.delete(id); response(event, ctx, event?.last_assistant_message ? [event.last_assistant_message] : event?.messages); }
     catch { /* Never escape OMP callbacks. */ }
   });
 

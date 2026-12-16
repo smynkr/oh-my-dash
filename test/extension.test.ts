@@ -668,6 +668,19 @@ const syntheticAskQuestions = [
     } finally { timers.restore(); }
   });
 
+  test("a session that stops after a scheduled continuation gets its idle claim back", () => {
+    const timers = fakeIntervals();
+    const ctx = { ...interactiveCtx, isIdle: () => true };
+    const beat = () => { posts.length = 0; for (const tick of timers.ticks) tick(); return beats(); };
+    try {
+      fire("session_start", {}, ctx);
+      fire("agent_end", { willContinue: true, messages: [] }, ctx);
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: null }]);
+      fire("session_stop", {}, ctx);
+      expect(beat()).toEqual([{ body: { sessionId: "synthetic-session" }, activity: "idle" }]);
+    } finally { timers.restore(); }
+  });
+
   test("non-interactive context does not post", () => {
     fire("session_start", {}, headlessCtx);
     expect(posts).toHaveLength(0);

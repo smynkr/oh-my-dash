@@ -363,7 +363,7 @@ test("Codex identity configuration requires explicit homes and canonicalizes ali
 
 describe("Codex app-server adapter", () => {
   test("the runner's health line names only unhealthy profiles and newly dropped events", () => {
-    const ready = { accountAlias:"a", state:"ready" as const, loaded:1, version:"0.160.0", syncFailures:0, lastSyncOkAgoMs:5 };
+    const ready = { accountAlias:"a", state:"ready" as const, loaded:1, version:"0.160.0", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:0 };
     expect(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready] })).toBeNull();
     expect(codexHealthLine({ enabled:true, forwardEvictions:3, identities:[ready] }, 3)).toBeNull();
     expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:4, identities:[ready] }, 3)!)).toEqual({ forwardEvictions:4, identities:[] });
@@ -372,10 +372,17 @@ describe("Codex app-server adapter", () => {
     expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready, failing, offline] })!)).toEqual({
       forwardEvictions:0,
       identities:[
-        { accountAlias:"b", state:"ready", syncFailures:2, lastSyncOkAgoMs:90_000 },
-        { accountAlias:null, state:"offline", syncFailures:0, lastSyncOkAgoMs:null },
+        { accountAlias:"b", state:"ready", syncFailures:2, lastSyncOkAgoMs:90_000, controlPollFailing:0 },
+        { accountAlias:null, state:"offline", syncFailures:0, lastSyncOkAgoMs:null, controlPollFailing:0 },
       ],
     });
+    // A reply poll that cannot reach the hub keeps the line printing, and the line stops once it answers.
+    const polling = { ...ready, accountAlias:"c", controlPollFailing:1 };
+    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready, polling] })!)).toEqual({
+      forwardEvictions:0,
+      identities:[{ accountAlias:"c", state:"ready", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:1 }],
+    });
+    expect(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready] })).toBeNull();
   });
 
   test("discovers and identity-maps app-server threads while ingesting prompts, output, and liveness", async () => {
@@ -1657,6 +1664,118 @@ describe("Codex app-server adapter", () => {
     expect(gaps[3]!).toBeGreaterThanOrEqual(350);
     expect(attempts.length).toBe(5);
   }, 10_000);
+
+  test("a control poll that cannot reach the hub is counted in health until it answers again", async () => {
+    const home = makeHome("poll-failing-home");
+    let unreachable = true;
+    const fetchImpl = (async (input: string | URL | Request) => {
+      if (String(input).includes("/reply/wait/")) {
+        if (unreachable) throw new TypeError("synthetic connection refused");
+        // An empty long poll: the hub answers 204 after a short wait.
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 20));
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"PollFailing", codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:"poll_failing_thread" } } },
+      retryDelayMs: 50,
+    });
+    try {
+      await adapter.waitForReady(5_000);
+      await waitFor(() => adapter.health().identities[0]?.controlPollFailing === 1, 8_000);
+      unreachable = false;
+      await waitFor(() => adapter.health().identities[0]?.controlPollFailing === 0, 8_000);
+    } finally { adapter.close(); }
+  }, 10_000);
+
+  test("a control poller stopped while its poll is failing no longer counts in health", async () => {
+    const home = makeHome("poll-stopped-home");
+    const fetchImpl = (async (input: string | URL | Request) => {
+      if (String(input).includes("/reply/wait/")) throw new TypeError("synthetic connection refused");
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"PollStopped", codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:"poll_stopped_thread" } } },
+      retryDelayMs: 50,
+    });
+    try {
+      await adapter.waitForReady(5_000);
+      await waitFor(() => adapter.health().identities[0]?.controlPollFailing === 1, 8_000);
+    } finally { adapter.close(); }
+    // Closing stops the poller in the middle of its backoff wait. Without the exit cleanup the mark would stay.
+    await waitFor(() => adapter.health().identities[0]?.controlPollFailing === 0, 8_000);
+  }, 20_000);
+
+  test("control poll server errors back off and are reported as poll_http_503", async () => {
+    const home = makeHome("poll-503-home");
+    const attempts: number[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      if (String(input).includes("/reply/wait/")) { attempts.push(Date.now()); return new Response(null, { status: 503 }); }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter, errors } = startAdapter({
+      identities: [{ accountAlias:"PollServerError", codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:"poll_503_thread" } } },
+      retryDelayMs: 50,
+    });
+    try {
+      await adapter.waitForReady(5_000);
+      await waitFor(() => attempts.length >= 5, 8_000);
+      expect(adapter.health().identities[0]?.controlPollFailing).toBe(1);
+    } finally { adapter.close(); }
+    expect(errors).toContain("codex control: poll_http_503");
+    const gaps = attempts.slice(1, 5).map((at, index) => at - attempts[index]!);
+    // Waits of 50, 100, 200 and 400 ms instead of a flat retry interval. Load can only lengthen a gap.
+    expect(gaps[3]!).toBeGreaterThanOrEqual(350);
+  }, 10_000);
+
+  for (const reset of [404, 200] as const) {
+    test(`a ${reset} control poll response resets the backoff that server errors built up`, async () => {
+      const home = makeHome(`poll-reset-${reset}-home`);
+      const attempts: number[] = [];
+      const fetchImpl = (async (input: string | URL | Request) => {
+        if (String(input).includes("/reply/wait/")) {
+          attempts.push(Date.now());
+          // Four server errors, then one response below 500, then server errors again.
+          const status = attempts.length === 5 ? reset : 503;
+          return new Response(status === 200 ? "{}" : null, { status });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof fetch;
+      const hub = new FakeControlHub();
+      activeHub = hub;
+      const { adapter } = startAdapter({
+        identities: [{ accountAlias:`PollReset${reset}`, codeHome:home }],
+        hub,
+        fetchImpl,
+        fixture: { profiles: { [basename(home)]: { threadId:`poll_reset_${reset}_thread` } } },
+        retryDelayMs: 50,
+      });
+      try {
+        await adapter.waitForReady(5_000);
+        await waitFor(() => attempts.length >= 7, 8_000);
+      } finally { adapter.close(); }
+      const gaps = attempts.slice(1, 7).map((at, index) => at - attempts[index]!);
+      // The wait grows to 400 ms before the reset response. After it the next server error waits 50 ms again.
+      expect(gaps[3]!).toBeGreaterThanOrEqual(350);
+      expect(gaps[5]!).toBeLessThan(400);
+    }, 10_000);
+  }
 
   test("retries only the target receipt after a transient acknowledgement failure", async () => {
     const home = makeHome("ack-retry-home");

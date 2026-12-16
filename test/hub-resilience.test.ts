@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDashServer, type ServerOptions } from "../src/server.ts";
@@ -13,7 +13,8 @@ type Health = {
   errors: Record<string, { count: number; lastAgoSec: number }>;
 };
 const envNames = ["DASH_TAILNET_PORT", "DASH_ALLOWED_HOSTS", "DASH_ALLOWED_PEERS", "DASH_TG_TOPICS", "DASH_TELEGRAM",
-  "DASH_TELEGRAM_API_BASE", "DASH_REPLIES", "DASH_JUDGE", "DASH_CODEX", "DASH_CODEX_BIN", "DASH_CODEX_IDENTITIES", "DASH_HOST"];
+  "DASH_TELEGRAM_API_BASE", "DASH_REPLIES", "DASH_JUDGE", "DASH_CODEX", "DASH_CODEX_BIN", "DASH_CODEX_IDENTITIES", "DASH_HOST",
+  "DASH_SNAPSHOT_HOURS", "DASH_SNAPSHOT_KEEP"];
 let app: App;
 let base = "";
 let dir = "";
@@ -173,6 +174,26 @@ test("an event is still broadcast when recording its source report fails", async
   } finally { await stream.close(); }
 });
 
+test("a heartbeat that brings a session back is still broadcast when recording its source report fails", async () => {
+  const key = `${localHost()}|omp|omp_back`;
+  const beat = () => post("/ingest/liveness/omp", { sessionId: "omp_back" }, { "X-Dash-Host": localHost() });
+  await ompEvent("omp_back", "session_start");
+  // More than two minutes without a heartbeat: the sweep hides the session until its terminal reports again.
+  clock += 121_000;
+  await app.runLiveness();
+  expect(app.db.getSession(key)).toMatchObject({ alive: false });
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  try {
+    await stream.nextFrame();
+    app.db.recordSourceReport = () => { throw new Error("synthetic bookkeeping failure"); };
+    expect((await beat()).status).toBe(200);
+    expect(await stream.nextEvent("session")).toMatchObject({ key, alive: true });
+    expect(app.malformedCount).toBe(0);
+    expect(app.ingestFailedCount).toBe(0);
+    expect((await health()).errors).toEqual({ "source report:Error:unknown": { count: 1, lastAgoSec: 0 } });
+  } finally { await stream.close(); }
+});
+
 test("health answers with its counters when the database cannot be read", async () => {
   await post("/ingest/claude", "{not json", { "X-Dash-Host": "synthetic-host" });
   app.db.countSessions = () => { throw new Error("synthetic read failure"); };
@@ -181,4 +202,22 @@ test("health answers with its counters when the database cannot be read", async 
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ ok: false, rejected: 0, malformed: 1, ingestFailed: 0, uptimeSec: 0,
     errors: { "health:Error:unknown": { count: 1, lastAgoSec: 0 } } });
+});
+
+test("healthz reports the scheduled snapshot, and the first sweep writes one", async () => {
+  expect(await health()).toMatchObject({ snapshot: { enabled: true, count: 0, last: null } });
+  clock = Date.UTC(2026, 0, 1, 3);
+  await app.runLiveness();
+  expect(await health()).toMatchObject({ snapshot: { enabled: true, count: 1, last: "2026-01-01T03:00:00.000Z" } });
+  expect(readdirSync(join(dir, "snapshots"))).toEqual(["dash-20260101T030000Z.sqlite"]);
+});
+
+test("DASH_SNAPSHOT_HOURS=0 disables the snapshot: health says so and no directory is created", async () => {
+  process.env.DASH_SNAPSHOT_HOURS = "0";
+  app.close();
+  start();
+  clock = Date.UTC(2026, 0, 1, 3);
+  await app.runLiveness();
+  expect(await health()).toMatchObject({ snapshot: { enabled: false, count: 0, last: null } });
+  expect(existsSync(join(dir, "snapshots"))).toBe(false);
 });
