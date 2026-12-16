@@ -33,7 +33,7 @@ bun test --timeout 60000
 bun start
 ```
 
-`bun test` includes a type check (`bun run typecheck` runs it alone). It fails on a type error that is not already counted in `scripts/typecheck-baseline.json`, and when an error has been fixed but the baseline still counts it; `bun run typecheck --update` lowers the baseline and never raises it.
+`bun test` includes a type check (`bun run typecheck` runs it alone). It fails on a type error that is not already counted in `scripts/typecheck-baseline.json`, on any error in the compiler's configuration, and when an error has been fixed but the baseline still counts it; `bun run typecheck --update` lowers the baseline and never raises it, and leaves it alone while the compiler reports an error the baseline does not allow.
 
 Open <http://127.0.0.1:4777/>. Stop the server with `Ctrl-C`. The server binds to loopback only; it has no login or password. Do not expose this address or reverse-proxy port `4777` to a network. See [Security](SECURITY.md) and the [macOS runbook](docs/runbook.md) before configuring a background service or remote access.
 

@@ -66,7 +66,7 @@ test("a fixed error fails the check until the baseline is lowered", () => {
   expect(result.problems).toEqual(['a.ts: 0 TS2322 errors, the baseline still allows 1. Run "bun run typecheck --update" and commit the lowered baseline.']);
   expect(result.stale).toBe(true);
   expect(update(dir, baseline)).toEqual({ baseline: {}, outcome: "lowered" });
-  expect(check(dir, {})).toEqual({ problems: [], current: {}, stale: false, usable: true });
+  expect(check(dir, {})).toEqual({ problems: [], current: {}, stale: false, usable: true, newErrors: false });
 });
 
 test("lowering the baseline never raises a count or adds an entry", () => {
@@ -87,6 +87,34 @@ test("an update lowers the baseline only when two compiler runs in a row report 
   expect(update(dir, baseline, fakeCompiler("Killed", 1))).toEqual({ baseline, outcome: "unchanged" });
 });
 
+test("an update leaves the baseline alone while the compiler reports an error the baseline does not allow", () => {
+  const baseline = { "a.ts": { TS2322: 1 }, "b.ts": { TS2322: 1 } };
+  // A missing type package: the compiler reports that and none of the errors that are still in the files.
+  const unconfigured = project({ "a.ts": WRONG, "b.ts": WRONG }, { types: ["a-type-package-that-is-not-installed"] });
+  expect(check(unconfigured, baseline).current).toEqual({});
+  expect(update(unconfigured, baseline)).toEqual({ baseline, outcome: "blocked" });
+  // A mistyped option: the check it was meant to turn on is off, so the error that check reports is missing.
+  const unused = { "a.ts": "const unused = 1;\nexport {};\n" }, allowed = { "a.ts": { TS6133: 1 } };
+  expect(check(project(unused, { noUnusedLocals: true }), allowed).problems).toEqual([]);
+  const mistyped = project(unused, { noUnusedLocals: "yes" });
+  expect(check(mistyped, allowed).current).toEqual({});
+  expect(update(mistyped, allowed)).toEqual({ baseline: allowed, outcome: "blocked" });
+  // A baseline that lists the configuration error does not make it acceptable, so the update stays blocked.
+  const listed = { ...allowed, "tsconfig.json": { TS5024: 1 } };
+  expect(update(mistyped, listed)).toEqual({ baseline: listed, outcome: "blocked" });
+  // With the option corrected the error is reported again, and the update only drops the entry for the configuration file.
+  expect(update(project(unused, { noUnusedLocals: true }), listed)).toEqual({ baseline: allowed, outcome: "lowered" });
+  // A new error beside a fixed one: the baseline is lowered once the new error is gone.
+  const dir = project({ "a.ts": WRONG, "b.ts": RIGHT, "c.ts": WRONG });
+  expect(update(dir, baseline)).toEqual({ baseline, outcome: "blocked" });
+  writeFileSync(join(dir, "c.ts"), RIGHT);
+  expect(update(dir, baseline)).toEqual({ baseline: { "a.ts": { TS2322: 1 } }, outcome: "lowered" });
+  // An error without a file that only the second run reports.
+  const one = { output: ERROR, exitCode: 1 }, broken = { output: `${ERROR}\nerror TS2688: Cannot find type definition file for 'node'.`, exitCode: 1 };
+  expect(update(dir, { "a.ts": { TS2322: 3 } }, sequenceCompiler([one, broken]))).toEqual({ baseline: { "a.ts": { TS2322: 3 } }, outcome: "refused" });
+  expect(update(dir, { "a.ts": { TS2322: 3 } }, sequenceCompiler([broken, one]))).toEqual({ baseline: { "a.ts": { TS2322: 3 } }, outcome: "blocked" });
+});
+
 test("differences are reported per file and error code, in both directions", () => {
   expect(compare({ "a.ts": { TS1: 2 }, "b.ts": { TS1: 1 }, "d.ts": { TS1: 1 } }, { "a.ts": { TS1: 3 }, "c.ts": { TS2: 1 }, "d.ts": { TS1: 1 } })).toEqual({
     added: [{ file: "a.ts", code: "TS1", baseline: 2, current: 3 }, { file: "c.ts", code: "TS2", baseline: 0, current: 1 }],
@@ -97,8 +125,14 @@ test("differences are reported per file and error code, in both directions", () 
 test("a configuration error fails the check although no file has an error", () => {
   const { problems, current } = check(project({ "a.ts": RIGHT }, { types: ["a-type-package-that-is-not-installed"] }), {});
   expect(current).toEqual({});
-  expect(problems).toHaveLength(1);
+  expect(problems).toHaveLength(2);
   expect(problems[0]).toMatch(/^error TS\d+: .*a-type-package-that-is-not-installed/);
+  expect(problems[1]).toBe("The baseline cannot accept an error in the compiler's configuration: fix it.");
+  // An error reported against the configuration file fails the check too, also when the baseline lists it.
+  const listed = check(project({ "a.ts": RIGHT }, { noUnusedLocals: "yes" }), { "tsconfig.json": { TS5024: 1 } });
+  expect(listed.problems[0]).toMatch(/^tsconfig\.json\(\d+,\d+\): error TS5024: /);
+  expect(listed.problems[1]).toBe("The baseline cannot accept an error in the compiler's configuration: fix it.");
+  expect(listed).toMatchObject({ current: {}, newErrors: true, usable: true });
 });
 
 test("a compiler that is missing, crashes or contradicts its own exit code never passes", () => {
@@ -109,14 +143,14 @@ test("a compiler that is missing, crashes or contradicts its own exit code never
   expect(check(dir, {}, fakeCompiler("something went wrong", 1)).problems).toEqual(["The TypeScript compiler did not give a usable result (exit code 1). Run \"bun install\" if it is not installed.", "something went wrong"]);
   expect(check(dir, { "a.ts": { TS2322: 1 } }, fakeCompiler(ERROR, 0)).problems[0]).toMatch(UNUSABLE);
   // The stand-in is believed when it is consistent, so the refusals above come from the checks and not from the stand-in.
-  expect(check(dir, { "a.ts": { TS2322: 1 } }, fakeCompiler(ERROR, 1))).toEqual({ problems: [], current: { "a.ts": { TS2322: 1 } }, stale: false, usable: true });
+  expect(check(dir, { "a.ts": { TS2322: 1 } }, fakeCompiler(ERROR, 1))).toEqual({ problems: [], current: { "a.ts": { TS2322: 1 } }, stale: false, usable: true, newErrors: false });
 });
 
 test("output that is not an error report never passes, also beside an error the baseline accepts", () => {
   const dir = project({ "a.ts": RIGHT }), baseline = { "a.ts": { TS2322: 1 } };
   // Exit code 1 and one accepted error look like a normal run; the extra line says the compiler did not finish its report.
   const cut = check(dir, baseline, fakeCompiler(`${ERROR}\nKilled`, 1));
-  expect(cut).toEqual({ problems: ["The TypeScript compiler did not give a usable result (exit code 1). Run \"bun install\" if it is not installed.", ERROR, "Killed"], current: baseline, stale: false, usable: false });
+  expect(cut).toEqual({ problems: ["The TypeScript compiler did not give a usable result (exit code 1). Run \"bun install\" if it is not installed.", ERROR, "Killed"], current: baseline, stale: false, usable: false, newErrors: false });
   // What the compiler's launcher prints when the compiler process it started dies: an uncaught error after the partial report.
   const launcher = [ERROR, "node:child_process:960", "    throw err;", "    ^", "Error: Command failed: tsc -p . --pretty false", "    at checkExecSyncError (node:child_process:885:11)"].join("\n");
   expect(check(dir, baseline, fakeCompiler(launcher, 1)).problems[0]).toMatch(UNUSABLE);
