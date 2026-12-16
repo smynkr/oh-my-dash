@@ -35,6 +35,23 @@
     const pick = decision.options[picks.get(g)], rec = recOf(decision), head = `${g + 1}. ${flatText(decision.title)} →`;
     return pick ? `${head} ${pick.key} (${JSON.stringify(flatText(pick.label))}).` : rec ? `${head} your recommendation (${JSON.stringify(flatText(rec.label))}).` : `${head} your call.`;
   }).join(' ')}`;
+  // Remote approvals (docs/spec/design-remote-approvals.md). The input is shown exactly: pretty-printed only when that
+  // changes nothing but whitespace, and every hidden or control character written out as [U+XXXX]. Keep DECEPTIVE_CHARS
+  // in step with src/approvals.ts.
+  const DECEPTIVE_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+  const revealChars = (text) => String(text ?? '').replace(DECEPTIVE_CHARS, char => `[U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+  const hasHiddenChars = (text) => String(text ?? '').search(DECEPTIVE_CHARS) !== -1;
+  // The working directory is shown on one line, so its line breaks and tabs are written out as well: kept as they
+  // are, they would make a path read as a different one.
+  const LINE_BREAKS = /[\t\n\u2028\u2029]/gu;
+  const revealLine = (text) => revealChars(text).replace(LINE_BREAKS, char => `[U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+  const hasLineBreaks = (text) => String(text ?? '').search(LINE_BREAKS) !== -1;
+  const approvalText = (toolInput) => {
+    try {
+      const parsed = JSON.parse(toolInput);
+      return JSON.stringify(parsed) === toolInput ? JSON.stringify(parsed, null, 2) : String(toolInput);
+    } catch { return String(toolInput ?? ''); }
+  };
   const postJson = (url, body = {}) => fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
   // One-pixel grid tracks pack natural-height cards without changing DOM/tab order.
@@ -691,7 +708,10 @@
         ? 'Answer in Antigravity (remote questions are opt-in via --remote-questions)'
         : 'Answer in the terminal or Remote Control (remote questions are opt-in)';
     }
-    if (harness === 'claude' && ['permission','permission_prompt','elicitation_dialog','elicitation_url_dialog'].includes(reason)) return 'Answer in the terminal or Remote Control (dialog answering: Step 6)';
+    if (harness === 'claude' && ['permission','permission_prompt'].includes(reason)) return Array.isArray(s.approvals) && s.approvals.length
+      ? 'Approve or deny the permission request above, or answer in the terminal'
+      : 'Answer in the terminal or Remote Control (remote approvals are opt-in)';
+    if (harness === 'claude' && ['elicitation_dialog','elicitation_url_dialog'].includes(reason)) return 'Answer in the terminal or Remote Control';
     if (harness === 'agy' && ['permission','permission_prompt','elicitation_dialog','elicitation_url_dialog'].includes(reason)) return 'Approve or answer in Antigravity (terminal/UI dialog)';
     if (harness === 'omp' && reason === 'permission') return 'Approve in the terminal (dialog answering: Step 6)';
     if (harness === 'codex' && reason === 'permission')
@@ -1063,6 +1083,40 @@
     }
   }
 
+  // action: allow, deny or release (leave the prompt to the terminal). The decision carries the input hash the owner saw.
+  async function decideApproval(key, approval, action) {
+    if (state.replyPending.has(key)) return;
+    const stale = 'Out of date: this permission request was answered, replaced or expired';
+    const session = state.sessions.find(item => responseKey(item) === key);
+    if (!session || !(session.approvals || []).some(item => item.id === approval.id && item.inputHash === approval.inputHash)) {
+      await loadSessions().catch(() => {});
+      replyNotice(key, stale);
+      return;
+    }
+    state.replyNotices.delete(key);
+    state.replyPending.add(key);
+    patchSessionCard(session, session);
+    try {
+      const response = action === 'release'
+        ? await postJson(`/api/sessions/${encodeURIComponent(key)}/approval/release`, { approvalId: approval.id })
+        : await postJson(`/api/sessions/${encodeURIComponent(key)}/approval`, { approvalId: approval.id, decision: action, inputHash: approval.inputHash });
+      if (!response.ok) {
+        await loadSessions().catch(() => {});
+        replyNotice(key, response.status === 404 || response.status === 409 ? stale
+          : response.status === 503 ? 'Not sent: dash could not write this decision to its audit log.' : 'Could not send this decision.');
+        return;
+      }
+      replyNotice(key, action === 'allow' ? 'Approved once. If the terminal answered first, Claude ignores it.'
+        : action === 'deny' ? 'Denied. If the terminal answered first, Claude ignores it.' : 'Left for the terminal.');
+      await loadSessions().catch(() => {});
+    } catch { replyNotice(key, 'Could not send this decision.'); }
+    finally {
+      state.replyPending.delete(key);
+      const current = state.sessions.find(item => responseKey(item) === key);
+      if (current) patchSessionCard(current, current);
+    }
+  }
+
   async function releaseQuestionToTerminal(key, questionId) {
     if (state.replyPending.has(key)) return;
     const session = state.sessions.find(item => responseKey(item) === key);
@@ -1113,6 +1167,7 @@
     const pending = pendingId ? s.pendingQuestion : undefined, structuredQuestion = structuredHarness && Boolean(pending);
     const draftKey = pendingId ? `${key}#${pendingId}` : key, allowed = message.allowed && !dialogCopy;
     controls.append(el('p', 'reply-target', `Target locked · ${nameOf(s)} · ${identityText(s)}`));
+    if (harness === 'claude' && Array.isArray(s.approvals) && s.approvals.length) controls.append(renderPendingApprovals(key, s.approvals, busy));
     if (pending) controls.append(renderPendingQuestion(key, pending, busy, harness));
     const actions = el('div', 'reply-actions');
     if (!structuredQuestion) {
@@ -1236,6 +1291,37 @@
     }
     const notice = el('p', 'reply-status', state.replyNotices.get(key) || ''); notice.setAttribute('role', 'status'); notice.setAttribute('aria-live', 'polite'); controls.append(notice);
     return controls;
+  }
+
+  function renderPendingApprovals(key, approvals, busy) {
+    const box = el('div', 'decisions approvals');
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', 'Pending permission requests');
+    for (const approval of approvals) {
+      const item = el('div', 'approval'), text = approvalText(approval.toolInput), mode = approval.permissionMode;
+      item.dataset.approvalId = approval.id;
+      item.append(el('p', 'decision-title', `Permission request · ${revealChars(approval.toolName)}${mode ? ` · ${revealChars(mode)} mode` : ''}`));
+      if (approval.cwd) item.append(el('p', 'reply-hint approval-cwd', revealLine(approval.cwd)));
+      const input = el('pre', 'approval-input', revealChars(text));
+      input.setAttribute('aria-label', `${approval.toolName} input`);
+      item.append(input);
+      if (hasHiddenChars(text) || hasHiddenChars(approval.cwd) || hasLineBreaks(approval.cwd)) {
+        item.append(el('p', 'reply-hint reply-dialog-note', 'This request contains hidden or control characters, written out as [U+…]. Read it closely before approving.'));
+      }
+      const expires = Number(approval.expiresAt);
+      item.append(el('p', 'reply-hint', `${Number.isFinite(expires) ? `Expires ${new Date(expires).toLocaleTimeString()}. ` : ''}Approve once allows this call only. If you already answered in the terminal, this clears when the turn ends.`));
+      const actions = el('div', 'decision-options');
+      for (const [label, action, cls] of [['Approve once', 'allow', 'button-primary'], ['Deny', 'deny', 'button-secondary'], ['Answer in terminal', 'release', 'button-secondary']]) {
+        const button = el('button', `button ${cls}`, label);
+        button.type = 'button'; button.disabled = busy; button.dataset.approvalAction = action;
+        button.dataset.replyFocus = `approval-${approval.id}-${action}`;
+        button.addEventListener('click', () => decideApproval(key, approval, action));
+        actions.append(button);
+      }
+      item.append(actions);
+      box.append(item);
+    }
+    return box;
   }
 
   function renderPendingQuestion(key, pending, busy, harness) {

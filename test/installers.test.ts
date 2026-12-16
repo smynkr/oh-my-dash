@@ -28,10 +28,11 @@ afterEach(async () => { await rm(scratch, { recursive: true, force: true }); });
 const claudeArgs = (argv: string[]) => parseClaudeArgs(["--settings", settings,
   "--reply-script", join(scratch, "default scripts", "reply-wait.sh"),
   "--question-helper", join(scratch, "default scripts", "claude-question.py"),
+  "--approval-helper", join(scratch, "default scripts", "claude-approval.py"),
   "--autopilot-dialog-helper", join(scratch, "default scripts", "claude-autopilot-dialog.py"),
   "--autopilot-fence-helper", join(scratch, "default scripts", "claude-autopilot-fence.py"), ...argv]);
 const updateSettings = (options: Parameters<typeof updateClaudeSettings>[0]) => {
-  for (const path of [options.settings, options.replyScript, options.questionHelper, options.autopilotDialogHelper, options.autopilotFenceHelper])
+  for (const path of [options.settings, options.replyScript, options.questionHelper, options.approvalHelper, options.autopilotDialogHelper, options.autopilotFenceHelper])
     expect(path.startsWith(`${scratch}/`)).toBe(true);
   return updateClaudeSettings(options);
 };
@@ -210,6 +211,64 @@ describe("Claude hook installer", () => {
     expect((await lstat(helper)).mode & 0o777).toBe(0o700);
     await updateSettings({ ...optIn, uninstall: true });
     expect(await Bun.file(helper).exists()).toBe(false);
+    expect(await settingsDoc()).toEqual(original);
+  });
+
+  test("remote approvals are opt-in: one PermissionRequest group with no matcher, no onFailure and a hook timeout past the helper's", async () => {
+    const helper = join(scratch, "approval helper's.py");
+    const optIn = claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude",
+      "--host", "synthetic-host", "--remote-approvals", "--approval-helper", helper, "--python3", "/usr/bin/python3"]);
+    expect(optIn.approvalTimeoutMs).toBe(900_000);
+    await updateSettings(optIn);
+    const hooks = (await settingsDoc()).hooks as Record<string, Array<Record<string, unknown> & {
+      hooks: Array<Record<string, unknown> & { command: string }>;
+    }>>;
+    const approvalGroups = hooks.PermissionRequest.filter(group => group.hooks.some(hook => hook.command.includes("# dash-hook-approval")));
+    const quotedHelper = helper.replaceAll("'", "'\\''");
+    expect(approvalGroups).toEqual([{ hooks: [{
+      type: "command", timeout: 910,
+      command: `'/usr/bin/python3' '${quotedHelper}' --hub-url 'http://127.0.0.1:4777' --host 'synthetic-host' --timeout-ms '900000' # dash-hook-approval`,
+    }] }]);
+    expect(hooks.PermissionRequest.some(group => group.hooks.some(hook => hook.command.includes("X-Dash-Kind:")))).toBe(true);
+    expect(JSON.stringify(hooks)).not.toContain("onFailure");
+    expect(await readFile(helper, "utf8")).toBe(await readFile(join(process.cwd(), "scripts/claude-approval.py"), "utf8"));
+    expect((await lstat(helper)).mode & 0o777).toBe(0o700);
+
+    await updateSettings(claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude",
+      "--host", "synthetic-host", "--remote-approvals", "--approval-helper", helper, "--approval-timeout-ms", "60000"]));
+    const shorter = (await settingsDoc()).hooks.PermissionRequest.flatMap(group => group.hooks)
+      .filter(hook => hook.command.includes("# dash-hook-approval"));
+    expect(shorter).toHaveLength(1);
+    expect(shorter[0]).toMatchObject({ timeout: 70 });
+    expect(shorter[0]!.command).toContain("--timeout-ms '60000' # dash-hook-approval");
+
+    await updateSettings({ ...optIn, uninstall: true });
+    expect(await Bun.file(helper).exists()).toBe(false);
+    expect(await settingsDoc()).toEqual(original);
+  });
+
+  test("reinstalling without the approvals opt-in removes the hook and its owned helper", async () => {
+    const helper = join(scratch, "approval helper.py");
+    const flags = ["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude", "--host", "synthetic-host", "--approval-helper", helper];
+    await updateSettings(claudeArgs([...flags, "--remote-approvals"]));
+    expect(await Bun.file(helper).exists()).toBe(true);
+    await updateSettings(claudeArgs(flags));
+    const hooks = (await settingsDoc()).hooks;
+    expect(hooks.PermissionRequest.some(group => group.hooks.some(hook => hook.command.includes("# dash-hook-approval")))).toBe(false);
+    expect(await Bun.file(helper).exists()).toBe(false);
+  });
+
+  test("the approvals opt-in refuses bad timeouts and a relative or foreign helper", async () => {
+    for (const value of ["9999", "3600001", "15s", "-1"])
+      expect(() => claudeArgs(["--remote-approvals", "--approval-timeout-ms", value])).toThrow(/--approval-timeout-ms/);
+    expect(() => claudeArgs(["--remote-approvals", "--approval-helper", "scripts/claude-approval.py"])).toThrow(/absolute path/);
+    expect(claudeArgs(["--approval-timeout-ms", "10000"]).approvalTimeoutMs).toBe(10_000);
+    expect(claudeArgs(["--approval-timeout-ms", "3600000"]).approvalTimeoutMs).toBe(3_600_000);
+    const foreign = join(scratch, "someone else's helper.py");
+    await writeFile(foreign, "print('not dash')\n");
+    await expect(updateSettings(claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude",
+      "--host", "synthetic-host", "--remote-approvals", "--approval-helper", foreign]))).rejects.toThrow(/Refusing to overwrite a non-Dash Claude approval helper/);
+    expect(await readFile(foreign, "utf8")).toBe("print('not dash')\n");
     expect(await settingsDoc()).toEqual(original);
   });
 

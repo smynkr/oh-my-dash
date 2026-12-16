@@ -340,3 +340,57 @@ test("readConsoleLocation and setViewUrl preserve timeline view hash without ses
   expect(loc.hash).toBe("#session=mac%7Cclaude%7Cs1");
   expect(api.readConsoleLocation()).toEqual({ key: "mac|claude|s1", response: null, view: "console" });
 });
+test("console approval helpers reveal the same hidden characters the hub flags, and show input losslessly", async () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const start = script.indexOf("  const DECEPTIVE_CHARS =");
+  const end = script.indexOf("  const postJson =", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const helpers = new Function(`${script.slice(start, end)} return { revealChars, hasHiddenChars, revealLine, hasLineBreaks, approvalText };`)() as {
+    revealChars: (text: string) => string; hasHiddenChars: (text: string) => boolean; approvalText: (input: string) => string;
+    revealLine: (text: string) => string; hasLineBreaks: (text: string | null) => boolean;
+  };
+  const { hasDeceptiveCharacters, approvalPreview } = await import("../src/approvals.ts");
+  const ranges = [[0, 0xffff], [0xe0000, 0xe01ff]] as const;
+  for (const [low, high] of ranges) for (let point = low; point <= high; point++) {
+    if (point >= 0xd800 && point <= 0xdfff) continue;
+    const char = String.fromCodePoint(point);
+    if (helpers.hasHiddenChars(char) !== hasDeceptiveCharacters(char)) throw new Error(`U+${point.toString(16)} differs`);
+  }
+  // Calling twice checks the global pattern's lastIndex does not leak between calls.
+  expect(helpers.hasHiddenChars(`a${String.fromCodePoint(0x202e)}`)).toBe(true);
+  expect(helpers.hasHiddenChars(`a${String.fromCodePoint(0x202e)}`)).toBe(true);
+  expect(helpers.hasHiddenChars("tab\tand\nnewline")).toBe(false);
+  expect(helpers.revealChars(`cat notes${String.fromCodePoint(0x202e)}hs.txt${String.fromCodePoint(0xe0041)}`))
+    .toBe("cat notes[U+202E]hs.txt[U+E0041]");
+  expect(helpers.revealChars("tab\tand\nnewline")).toBe("tab\tand\nnewline");
+  // The working directory line also writes out line breaks and tabs, so a path cannot read as a different one.
+  const lineSeparator = String.fromCodePoint(0x2028), paragraphSeparator = String.fromCodePoint(0x2029);
+  expect(helpers.revealLine(`/srv/release\narchive\tx${lineSeparator}y${paragraphSeparator}z${String.fromCodePoint(0x202e)}`))
+    .toBe("/srv/release[U+000A]archive[U+0009]x[U+2028]y[U+2029]z[U+202E]");
+  expect(helpers.revealLine("/srv/project")).toBe("/srv/project");
+  for (const text of ["a\nb", "a\tb", `a${lineSeparator}b`, `a${paragraphSeparator}b`]) expect(helpers.hasLineBreaks(text)).toBe(true);
+  expect(helpers.hasLineBreaks("/srv/project")).toBe(false);
+  expect(helpers.hasLineBreaks(null)).toBe(false);
+  // Runs of spaces in the working directory are kept, not collapsed the way HTML collapses them by default.
+  const css = readFileSync(join(import.meta.dir, "../public/app.css"), "utf8");
+  expect(css).toMatch(/\.approval-cwd\{[^}]*white-space:pre-wrap/);
+  for (const input of ['{"command":"ls -la","description":"List"}', '{"n":12345678901234567890}', '{"10":"a","9":"b"}', '{"x":1.0}', "not json"])
+    expect(helpers.approvalText(input)).toBe(approvalPreview(input));
+  expect(helpers.approvalText('{"command":"ls"}')).toBe('{\n  "command": "ls"\n}');
+  expect(helpers.approvalText('{"x":1.0}')).toBe('{"x":1.0}');
+});
+test("permission prompts point at the approval panel only when one is pending", () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const start = script.indexOf("  function replyDialogCopy(");
+  const end = script.indexOf("\n  }\n", start) + 4;
+  expect(start).toBeGreaterThan(0);
+  const copy = new Function("statusOf", "byId", `${script.slice(start, end)} return replyDialogCopy;`)(
+    (s: { status: string }) => s.status, (s: Record<string, unknown>, ...names: string[]) => names.map(name => s[name]).find(v => v !== undefined),
+  ) as (session: Record<string, unknown>) => string;
+  const session = { status: "needs_input", harness: "claude", needsReason: "permission_prompt" };
+  expect(copy(session)).toBe("Answer in the terminal or Remote Control (remote approvals are opt-in)");
+  expect(copy({ ...session, approvals: [] })).toBe("Answer in the terminal or Remote Control (remote approvals are opt-in)");
+  expect(copy({ ...session, approvals: [{ id: "a" }] })).toBe("Approve or deny the permission request above, or answer in the terminal");
+  expect(copy({ ...session, needsReason: "elicitation_dialog" })).toBe("Answer in the terminal or Remote Control");
+});

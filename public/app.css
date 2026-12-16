@@ -475,3 +475,4 @@ body[data-quiet="1"] :is(.sources-explainer,.output-search-note,.console-read-gu
 .triage-item-title{font-size:12px;font-weight:650;color:#e8edf5;overflow-wrap:anywhere}
 .triage-item-meta{font-size:10px;color:var(--muted);overflow-wrap:anywhere}
 @media(max-width:650px){.triage-item{flex-direction:column;align-items:stretch}.triage-item .button,.reply-quick-chip,.cwd-copy{min-height:36px}}
+.approval{display:grid;gap:6px;min-width:0;padding:9px 10px;border:1px solid #6b5630;border-radius:7px;background:#16130d}.approval-input{margin:0;max-height:280px;overflow:auto;padding:8px 9px;border:1px solid #28313d;border-radius:6px;background:#10151b;color:#e8edf5;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.approval-cwd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}

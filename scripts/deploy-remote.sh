@@ -2,7 +2,10 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <ssh-target> <host-label> [--apply] [--uninstall]" >&2
+  echo "Usage: $0 <ssh-target> <host-label> [--apply] [--uninstall] [Claude hook options]" >&2
+  echo "Claude hook options are passed to install-claude-hooks.ts on the remote machine:" >&2
+  echo "  --remote-questions --remote-approvals --no-reply --autopilot --autopilot-dialogs" >&2
+  echo "  --question-timeout-ms <ms> --approval-timeout-ms <ms>" >&2
 }
 
 if [[ $# -lt 2 ]]; then usage; exit 2; fi
@@ -11,13 +14,40 @@ HOST=$2
 shift 2
 APPLY=0
 UNINSTALL=0
-for arg in "$@"; do
-  case "$arg" in
+# The installer removes any opt-in it is not given, so every opt-in the remote should keep must be passed on each run.
+HOOK_OPTIONS=""
+REMOTE_QUESTIONS=0
+AUTOPILOT_DIALOGS=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --apply) APPLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
+    --remote-questions|--remote-approvals|--no-reply|--autopilot|--autopilot-dialogs)
+      [[ $1 == --remote-questions ]] && REMOTE_QUESTIONS=1
+      [[ $1 == --autopilot-dialogs ]] && AUTOPILOT_DIALOGS=1
+      HOOK_OPTIONS+=" $1"
+      ;;
+    --question-timeout-ms|--approval-timeout-ms)
+      # The installer checks the range; this only keeps the value a plain number.
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]{1,9}$ ]]; then
+        echo "$1 needs a whole number of milliseconds" >&2
+        exit 2
+      fi
+      HOOK_OPTIONS+=" $1 $2"
+      shift
+      ;;
     *) usage; exit 2 ;;
   esac
+  shift
 done
+if (( UNINSTALL )) && [[ -n $HOOK_OPTIONS ]]; then
+  echo "Claude hook options do not apply to --uninstall" >&2
+  exit 2
+fi
+if (( REMOTE_QUESTIONS && AUTOPILOT_DIALOGS )); then
+  echo "--autopilot-dialogs cannot be combined with --remote-questions" >&2
+  exit 2
+fi
 
 if [[ ! "$HOST" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
   echo "Host label must match /^[A-Za-z0-9_-]{1,64}$/" >&2
@@ -62,7 +92,10 @@ fi
 claude_url="https://$HUB/ingest/claude"
 liveness_url="https://$HUB/ingest/liveness/claude"
 omp_url="https://$HUB/ingest/omp"
-claude_cmd="cd ~/.local/share/dash && bun run scripts/install-claude-hooks.ts --url $(quote "$claude_url") --reply-base $(quote "https://$HUB") --host $(quote "$HOST") && if [ -f ~/.claude/settings.canonical.json ]; then bun run scripts/install-claude-hooks.ts --settings ~/.claude/settings.canonical.json --url $(quote "$claude_url") --reply-base $(quote "https://$HUB") --host $(quote "$HOST"); fi"
+claude_cmd="cd ~/.local/share/dash && bun run scripts/install-claude-hooks.ts --url $(quote "$claude_url") --reply-base $(quote "https://$HUB") --host $(quote "$HOST")$HOOK_OPTIONS && if [ -f ~/.claude/settings.canonical.json ]; then bun run scripts/install-claude-hooks.ts --settings ~/.claude/settings.canonical.json --url $(quote "$claude_url") --reply-base $(quote "https://$HUB") --host $(quote "$HOST")$HOOK_OPTIONS; fi"
+if [[ -z $HOOK_OPTIONS ]]; then
+  echo "Note: no Claude hook options given. $HOST's Claude hooks are reinstalled without remote questions, remote approvals or autopilot, and with the stopped-turn reply waiter; pass the options it uses to keep them." >&2
+fi
 liveness_cmd="cd ~/.local/share/dash && bun run scripts/install-liveness-pusher.ts --url $(quote "$liveness_url") --host $(quote "$HOST")"
 omp_cmd="cd ~/.local/share/dash && bun run scripts/install-omp-extension.ts"
 omp_env_cmd="cd ~/.local/share/dash && bun run scripts/configure-remote-omp-env.ts --url $(quote "$omp_url") --host $(quote "$HOST")"

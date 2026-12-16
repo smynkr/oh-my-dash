@@ -14,7 +14,8 @@ const URL_RE = /^https?:\/\/[A-Za-z0-9._:[\]%-]+(?::\d+)?(?:\/[A-Za-z0-9._~:/?#[
 type Args = {
   settings: string; url: string; host: string; replyBase: string; replyScript: string;
   questionHelper: string; autopilotDialogHelper: string; autopilotFenceHelper: string; python3: string; questionTimeoutMs: number;
-  remoteQuestions: boolean; autopilotDialogs: boolean; autopilotFence: boolean;
+  approvalHelper: string; approvalTimeoutMs: number;
+  remoteQuestions: boolean; remoteApprovals: boolean; autopilotDialogs: boolean; autopilotFence: boolean;
   noReply: boolean; dryRun: boolean; uninstall: boolean;
 };
 
@@ -30,7 +31,10 @@ export function parseArgs(argv: string[]): Args {
     autopilotFenceHelper: join(homedir(), ".local/share/dash/scripts/claude-autopilot-fence.py"),
     python3: "/usr/bin/python3",
     questionTimeoutMs: 120_000,
+    approvalHelper: join(homedir(), ".local/share/dash/scripts/claude-approval.py"),
+    approvalTimeoutMs: 900_000,
     remoteQuestions: false,
+    remoteApprovals: false,
     autopilotDialogs: false,
     autopilotFence: false,
     noReply: false,
@@ -43,10 +47,12 @@ export function parseArgs(argv: string[]): Args {
     else if (flag === "--uninstall") result.uninstall = true;
     else if (flag === "--no-reply") result.noReply = true;
     else if (flag === "--remote-questions") result.remoteQuestions = true;
+    else if (flag === "--remote-approvals") result.remoteApprovals = true;
     else if (flag === "--autopilot-dialogs") result.autopilotDialogs = true;
     else if (flag === "--autopilot") result.autopilotFence = true;
     else if (["--settings", "--url", "--host", "--reply-base", "--reply-script",
-      "--question-helper", "--autopilot-dialog-helper", "--autopilot-fence-helper", "--python3", "--question-timeout-ms"].includes(flag)) {
+      "--question-helper", "--autopilot-dialog-helper", "--autopilot-fence-helper", "--python3", "--question-timeout-ms",
+      "--approval-helper", "--approval-timeout-ms"].includes(flag)) {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(`${flag} requires a value`);
       if (flag === "--settings") result.settings = value;
@@ -55,12 +61,17 @@ export function parseArgs(argv: string[]): Args {
       if (flag === "--reply-base") result.replyBase = value;
       if (flag === "--reply-script") result.replyScript = value;
       if (flag === "--question-helper") result.questionHelper = value;
+      if (flag === "--approval-helper") result.approvalHelper = value;
       if (flag === "--autopilot-dialog-helper") result.autopilotDialogHelper = value;
       if (flag === "--autopilot-fence-helper") result.autopilotFenceHelper = value;
       if (flag === "--python3") result.python3 = value;
       if (flag === "--question-timeout-ms") {
         if (!/^\d+$/.test(value)) throw new Error("--question-timeout-ms must be an integer");
         result.questionTimeoutMs = Number(value);
+      }
+      if (flag === "--approval-timeout-ms") {
+        if (!/^\d+$/.test(value)) throw new Error("--approval-timeout-ms must be an integer");
+        result.approvalTimeoutMs = Number(value);
       }
     } else throw new Error(`Unknown option: ${flag}`);
   }
@@ -75,11 +86,14 @@ export function parseArgs(argv: string[]): Args {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(result.host)) throw new Error("--host must be a short alphanumeric host label");
   if (!isAbsolute(result.replyScript)) throw new Error("--reply-script must be an absolute path");
   if (!isAbsolute(result.questionHelper)) throw new Error("--question-helper must be an absolute path");
+  if (!isAbsolute(result.approvalHelper)) throw new Error("--approval-helper must be an absolute path");
   if (!isAbsolute(result.autopilotDialogHelper)) throw new Error("--autopilot-dialog-helper must be an absolute path");
   if (!isAbsolute(result.autopilotFenceHelper)) throw new Error("--autopilot-fence-helper must be an absolute path");
   if (!isAbsolute(result.python3)) throw new Error("--python3 must be an absolute path");
   if (!Number.isSafeInteger(result.questionTimeoutMs) || result.questionTimeoutMs < 1000 || result.questionTimeoutMs > 600_000)
     throw new Error("--question-timeout-ms must be between 1000 and 600000");
+  if (!Number.isSafeInteger(result.approvalTimeoutMs) || result.approvalTimeoutMs < 10_000 || result.approvalTimeoutMs > 3_600_000)
+    throw new Error("--approval-timeout-ms must be between 10000 and 3600000");
   return result;
 }
 
@@ -87,6 +101,7 @@ function shellQuote(value: string): string { return `'${value.replaceAll("'", "'
 
 function dashGroups(options: Pick<Args, "url" | "host" | "replyBase" | "replyScript" | "noReply" |
   "remoteQuestions" | "autopilotDialogs" | "autopilotFence" | "questionTimeoutMs" | "questionHelper" |
+  "remoteApprovals" | "approvalTimeoutMs" | "approvalHelper" |
   "autopilotDialogHelper" | "autopilotFenceHelper" | "python3">) {
   const { url, host } = options;
   const command = `curl -s -m 3 -o /dev/null -X POST -H 'Content-Type: application/json' -H 'X-Dash-Host: ${host}' -H "X-Dash-Account-Alias: \${DASH_ACCOUNT_ALIAS:-}" -H "X-Dash-Entrypoint: \${CLAUDE_CODE_ENTRYPOINT:-}" -H "X-Dash-Attended: \${CLAUDE_CODE_SESSION_ATTENDED:-}" -H "X-Dash-Kind: \${CLAUDE_CODE_SESSION_KIND:-}" --data-binary @- ${shellQuote(url)} >/dev/null 2>&1; true # dash-hook`;
@@ -108,6 +123,13 @@ function dashGroups(options: Pick<Args, "url" | "host" | "replyBase" | "replyScr
       const questionCommand = `${shellQuote(options.python3)} ${shellQuote(options.questionHelper)} --hub-url ${shellQuote(options.replyBase)} --host ${shellQuote(host)} --timeout-ms ${shellQuote(String(options.questionTimeoutMs))} # dash-hook-question`;
       groups.push([event, { matcher: "AskUserQuestion", hooks: [{ type: "command", timeout: timeoutSeconds, command: questionCommand }] }]);
     }
+    if (event === "PermissionRequest" && options.remoteApprovals) {
+      // Asks the hub and waits for the owner's answer while the terminal dialog stays open (docs/spec/design-remote-approvals.md).
+      // No onFailure: a failed or timed-out helper must leave the prompt to the terminal, and "block" would deny it.
+      // No matcher: every prompt can be answered remotely; the helper itself skips AskUserQuestion and ExitPlanMode.
+      const approvalCommand = `${shellQuote(options.python3)} ${shellQuote(options.approvalHelper)} --hub-url ${shellQuote(options.replyBase)} --host ${shellQuote(host)} --timeout-ms ${shellQuote(String(options.approvalTimeoutMs))} # dash-hook-approval`;
+      groups.push([event, { hooks: [{ type: "command", timeout: Math.ceil(options.approvalTimeoutMs / 1000) + 10, command: approvalCommand }] }]);
+    }
     if (event === "Stop" && !options.noReply) {
       const pythonArgument = ` ${shellQuote(options.python3)}`;
       groups.push([event, { hooks: [{
@@ -121,6 +143,7 @@ function dashGroups(options: Pick<Args, "url" | "host" | "replyBase" | "replyScr
 
 export function mergeSettings(input: unknown, options: Pick<Args, "url" | "host" | "replyBase" | "replyScript" | "noReply" |
   "remoteQuestions" | "autopilotDialogs" | "autopilotFence" | "questionTimeoutMs" | "questionHelper" |
+  "remoteApprovals" | "approvalTimeoutMs" | "approvalHelper" |
   "autopilotDialogHelper" | "autopilotFenceHelper" | "python3" | "uninstall">): Record<string, unknown> {
   if (input === null || typeof input !== "object" || Array.isArray(input)) throw new Error("settings JSON must be an object");
   const doc = structuredClone(input) as Record<string, unknown>;
@@ -194,6 +217,24 @@ function hasAutopilotDialogHook(input: unknown): boolean {
       const command = (hook as Record<string, unknown>).command;
       return typeof command === "string" && command.includes("# dash-hook-autopilot-dialog");
     });
+  });
+}
+
+const approvalHelperSource = fileURLToPath(new URL("./claude-approval.py", import.meta.url));
+const approvalHelperMarker = "Synchronous Claude PermissionRequest bridge for remote Dash approvals.";
+
+function hasApprovalHook(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const hooks = (input as Record<string, unknown>).hooks;
+  const permissionRequest = hooks && typeof hooks === "object" && !Array.isArray(hooks)
+    ? (hooks as Record<string, unknown>).PermissionRequest : undefined;
+  return Array.isArray(permissionRequest) && permissionRequest.some(group => {
+    if (!group || typeof group !== "object" || Array.isArray(group)) return false;
+    const entries = (group as Record<string, unknown>).hooks;
+    return Array.isArray(entries) && entries.some(hook =>
+      !!hook && typeof hook === "object" && !Array.isArray(hook) &&
+      typeof (hook as Record<string, unknown>).command === "string" &&
+      ((hook as Record<string, unknown>).command as string).includes("# dash-hook-approval"));
   });
 }
 
@@ -288,6 +329,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   JSON.parse(output);
   const changed = output !== `${JSON.stringify(parsed, null, 2)}\n`;
   const removeHelper = hasQuestionHook(parsed) && (args.uninstall || !args.remoteQuestions);
+  const removeApprovalHelper = hasApprovalHook(parsed) && (args.uninstall || !args.remoteApprovals);
   const removeDialogHelper = hasAutopilotDialogHook(parsed) && (args.uninstall || !args.autopilotDialogs);
   const removeFenceHelper = hasAutopilotFenceHook(parsed) && (args.uninstall || !args.autopilotFence);
   const removeCache = (removeDialogHelper || removeFenceHelper) && (args.uninstall || (!args.autopilotDialogs && !args.autopilotFence));
@@ -304,6 +346,8 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   if (removeDialogHelper && !cacheWanted.has(dirname(args.autopilotDialogHelper))) cacheStale.add(dirname(args.autopilotDialogHelper));
   if (args.dryRun) return { output, changed };
   if (!args.uninstall && args.remoteQuestions) await installQuestionHelper(args.questionHelper);
+  if (!args.uninstall && args.remoteApprovals)
+    await installManagedHelper(args.approvalHelper,approvalHelperSource,approvalHelperMarker,"Claude approval helper");
   if (!args.uninstall && args.autopilotDialogs)
     await installManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker,"Claude dialog helper");
   if (!args.uninstall && args.autopilotFence)
@@ -312,6 +356,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
     await installManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker,"autopilot fence cache");
   if (!changed) {
     if (removeHelper) await removeQuestionHelper(args.questionHelper);
+    if (removeApprovalHelper) await removeManagedHelper(args.approvalHelper,approvalHelperSource,approvalHelperMarker);
     if (removeDialogHelper) await removeManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker);
     if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
     for (const directory of cacheStale)
@@ -331,6 +376,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
     throw error;
   }
   if (removeHelper) await removeQuestionHelper(args.questionHelper);
+  if (removeApprovalHelper) await removeManagedHelper(args.approvalHelper,approvalHelperSource,approvalHelperMarker);
   if (removeDialogHelper) await removeManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker);
   if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
   for (const directory of cacheStale)
