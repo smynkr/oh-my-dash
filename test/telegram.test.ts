@@ -3458,6 +3458,46 @@ describe("Telegram native question answers", () => {
     expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
   });
 
+  test("a parked question card keeps the picks already made when its retry succeeds", async () => {
+    let sweep!: () => void;
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });
+    const failed = { status: 503, body: { ok: false, error_code: 503 } };
+    // Question 1, then the needs-input alert. Question 2 fails in four attempts, the first sweep's retry fails in four
+    // more, and the second sweep's retry is delivered.
+    f.bot.sendSequence = [{ status: 200, body: ok({ message_id: 1001 }) }, { status: 200, body: ok({ message_id: 1002 }) },
+      ...Array.from({ length: 8 }, () => failed), { status: 200, body: ok({ message_id: 1003 }) }];
+    const { id, key, toolUseId } = registerClaudeQuestion(f, "parked-picks", [
+      { id: "first", question: "First synthetic question?", options: [{ label: "Alpha" }, { label: "Beta" }], multi: true },
+      { id: "second", question: "Second synthetic question?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    const wait = f.replies!.waitQuestion(key, id, toolUseId, 30_000);
+    await apiSettled(() => f.bot.count("sendMessage") === 6, "first question delivered and second parked");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
+    const q1 = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt && item.questionIndex === 0)!;
+
+    // The owner ticks option 1 on the delivered question 1 while its second question is parked.
+    tapQuestion(f, "park-pick-first", id, 0, "0", q1.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 1, "question 1 pick while parked");
+    expect(f.bot.calls.find(call => call.method === "answerCallbackQuery")!.body.text).toBe("Selected option 1.");
+
+    sweep();
+    await apiSettled(() => f.bot.count("sendMessage") === 10, "second parked attempt");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
+
+    sweep();
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).length === 2, "question 2 delivered on the retry");
+    const q2 = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt && item.questionIndex === 1)!;
+    tapQuestion(f, "park-pick-second", id, 1, "0", q2.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 2, "question 2 pick");
+    tapQuestion(f, "park-submit", id, 1, "s", q2.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 3, "answer submission");
+    expect(f.bot.calls.filter(call => call.method === "answerCallbackQuery").at(-1)!.body.text).toBe("Answers sent to Claude.");
+    expect(await wait).toEqual({
+      status: 200,
+      answers: { "First synthetic question?": "Alpha", "Second synthetic question?": "Yes" },
+    });
+  });
+
   test("an ambiguous question is not sent again when its session reports another event", async () => {
     const reports: string[] = [];
     const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() },

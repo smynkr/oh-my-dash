@@ -240,9 +240,13 @@ export function createTelegram(opts: TelegramOptions) {
   const questionRetries = new Map<string, number>();
   // Question ids with an ambiguous send. The card may already be in the chat, so no later event or sweep sends it again.
   const ambiguousQuestions = new Set<string>();
+  // Question id → the picks of its parked card. The card rebuilt for a retry or a later tap takes them back, so the
+  // answer still holds what the delivered keyboards show.
+  const parkedPicks = new Map<string, { key: string; epoch: number; picks: QuestionPick[] }>();
   const forgetQuestionProgress = (id: string) => {
     questionRetries.delete(id);
     ambiguousQuestions.delete(id);
+    parkedPicks.delete(id);
     for (const key of [...questionParts.keys()]) if (key.startsWith(`${id}:`)) questionParts.delete(key);
   };
   // Keeps the progress maps bounded by dropping the oldest entry.
@@ -1024,9 +1028,14 @@ export function createTelegram(opts: TelegramOptions) {
     }
     const destination = row ? questionDestination(row) : destinationForProject(dto.project);
     if (!destination) return undefined;
+    const questions = dto.pendingQuestion.questions, parked = parkedPicks.get(id);
+    parkedPicks.delete(id);
+    // Picks made under another pairing are not carried over.
+    const kept = parked && parked.key === key && parked.epoch === pairEpoch && parked.picks.length === questions.length
+      ? parked.picks : undefined;
     const card: QuestionCard = {
-      id, key, questions: dto.pendingQuestion.questions, destination,
-      picks: dto.pendingQuestion.questions.map(() => ({ selected: new Set(), useCustom: false })),
+      id, key, questions, destination,
+      picks: kept ?? questions.map(() => ({ selected: new Set(), useCustom: false })),
       messages, expiresAt: invocation?.expiresAt ?? now() + 7 * 86400_000, epoch: pairEpoch, active: true,
     };
     if (existing) existing.active = false;
@@ -1076,10 +1085,11 @@ export function createTelegram(opts: TelegramOptions) {
     for (const message of db.telegramQuestionMessagesForQuestion(id)) clearTelegramQuestionMessage(message);
   };
   // A failed send on a live card is parked. Its saved rows stay, so questions already delivered keep their keyboards,
-  // and the 60 s sweep's retry (questionCardFor) skips the questions already sent.
+  // and the 60 s sweep's retry (questionCardFor) skips the questions already sent. Its picks are kept for that card.
   const parkQuestionCard = (card: QuestionCard) => {
     card.active = false;
     if (questionCards.get(card.id) === card) questionCards.delete(card.id);
+    rememberQuestion(parkedPicks, card.id, { key: card.key, epoch: card.epoch, picks: card.picks });
   };
   const failQuestionCardSend = (card: QuestionCard, outcome: SendOutcome) => {
     if (!questionCardCanSend(card)) { invalidateQuestionCard(card); return; }
