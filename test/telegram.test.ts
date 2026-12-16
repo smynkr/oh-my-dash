@@ -145,7 +145,7 @@ const apiSettled = (check: () => boolean, label = "Bot API calls settled") => ev
 
 const resources: Array<() => void> = [];
 afterEach(() => { while (resources.length) resources.pop()!(); apiInFlight = new Set(); });
-function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: number }; sleep?: (ms: number) => Promise<void>; token?: string | undefined; snippetChars?: number; mode?: "input" | "turns" | "off"; seededQuestion?: boolean; pollStatus?: number; reportError?: (area: string, error: unknown) => void; repliesEnabled?: boolean; ttlMs?: number; topicsEnabled?: boolean; bindings?: { groupChatId: string; topics: Record<string, number | null> }; setTimer?: (fn: () => void, ms: number) => () => void; decisionsEnabled?: boolean; judgeEnabled?: boolean; observeReplies?: boolean; db?: DashDB; autopilot?: TelegramAutopilotOptions; approvals?: TelegramApprovalOptions } = {}) {
+function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: number }; sleep?: (ms: number) => Promise<void>; token?: string | undefined; snippetChars?: number; mode?: "input" | "turns" | "off"; seededQuestion?: boolean; pollStatus?: number; reportError?: (area: string, error: unknown) => void; repliesEnabled?: boolean; ttlMs?: number; topicsEnabled?: boolean; bindings?: { groupChatId: string; topics: Record<string, number | null> }; setTimer?: (fn: () => void, ms: number) => () => void; decisionsEnabled?: boolean; judgeEnabled?: boolean; observeReplies?: boolean; db?: DashDB; autopilot?: TelegramAutopilotOptions; approvals?: TelegramApprovalOptions; readToken?: () => Promise<string | undefined> } = {}) {
   const topicsEnabled = options.topicsEnabled ?? false;
   const db = options.db ?? new DashDB(":memory:", { topicsEnabled, decisionsEnabled: options.decisionsEnabled, judgeEnabled: options.judgeEnabled });
   const bot = new FakeBot();
@@ -164,7 +164,7 @@ function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: n
     send: options.observeReplies ? (dto, kind) => telegram.observe(dto, kind) : undefined }) : undefined;
   telegram = createTelegram({ db, apiBase: bot.base, fetch: trackedFetch, now: () => clock.now, replies, topicsEnabled, setTimer: options.setTimer,
     autopilot: options.autopilot, approvals: options.approvals,
-    readToken: async () => options.token === undefined ? token : options.token,
+    readToken: options.readToken ?? (async () => options.token === undefined ? token : options.token),
     sleep: options.sleep ?? (async ms => { clock.now += ms; }), snippetChars: options.snippetChars, reportError: options.reportError });
   resources.push(() => { telegram.close(); replies?.close(); bot.close(); db.close(); });
   telegram.start();
@@ -218,6 +218,14 @@ describe("Telegram startup and polling", () => {
     await eventually(() => f.telegram.health().state === "no_token");
     expect(delays).toContain(60_000);
     expect(f.bot.calls).toHaveLength(0);
+  });
+  test("reports starting, not no_token, until the first token read finishes", async () => {
+    let release: (value: string) => void = () => {};
+    const f = fixture({ paired: true, readToken: () => new Promise<string>(resolve => { release = resolve; }) });
+    await Bun.sleep(20);
+    expect(f.telegram.health().state).toBe("starting");
+    release(token);
+    await eventually(() => f.telegram.health().state === "ok", "poller after the token read");
   });
   test("refuses to poll when the bot has an existing webhook", async () => {
     const f = fixture({ webhook: "https://example.invalid/hook" });
@@ -4363,6 +4371,7 @@ describe("Telegram remote approvals", () => {
       expect(card.text).not.toContain(zeroWidth);
       expect(card.text).not.toContain("A1".repeat(25));
       expect([...card.text].length).toBeLessThan(3600);
+      expect(visibleText(card.text).length).toBeLessThanOrEqual(4096);
       tap(f, `crafted-${index}`, `pa:${id}:a`, messageIdOf(f.bot, card));
       await apiSettled(() => answerFor(f.bot, `crafted-${index}`) !== undefined, `crafted tap ${index}`);
       expect(answerFor(f.bot, `crafted-${index}`)).toBe("Approve this one in the dash console or in the terminal.");
@@ -4374,6 +4383,29 @@ describe("Telegram remote approvals", () => {
       const text = visibleText(cardFor(f.bot, `${"p".repeat(42)}${letter}`)!.text);
       expect(text).toContain(`/synthetic/release${String.fromCodePoint(0xfffd)}archive`);
       expect(text).not.toContain("release archive");
+    }
+    expect(f.acts).toEqual([]);
+  });
+
+  test("emoji count twice toward the length caps, so a card of them still fits Telegram's 4096 limit", async () => {
+    const f = await approvalFixture();
+    // 2,100 emoji are under 3,000 characters but 4,200 UTF-16 units, the way Telegram counts; the same holds for 150 in the path.
+    const cases = [
+      { input: JSON.stringify({ command: `echo ${"😀".repeat(2100)}` }), reason: "the input is too long to show in full" },
+      { input: approvalInput, cwd: `/synthetic/${"😀".repeat(150)}`, reason: "the working directory is too long to show in full" },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const id = f.register(item.input, item.cwd ? { cwd: item.cwd } : {});
+      await apiSettled(() => cardFor(f.bot, id) !== undefined, `emoji card ${index}`);
+      const card = cardFor(f.bot, id)!;
+      expect(card.reply_markup.inline_keyboard).toEqual([
+        [{ text: "Deny", callback_data: `pa:${id}:d` }], [{ text: "Answer in terminal", callback_data: `pa:${id}:t` }],
+      ]);
+      const text = visibleText(card.text);
+      expect(text).toContain(`Approve is not offered here: ${item.reason}.`);
+      expect(text.length).toBeLessThanOrEqual(4096);
+      // The clip never splits an emoji into a lone surrogate.
+      expect(text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
     }
     expect(f.acts).toEqual([]);
   });
