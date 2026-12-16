@@ -4,7 +4,8 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DashDB, type ResponseDTO, type SessionDTO } from "../src/db.ts";
-import { createTelegram, redact, type TelegramAutopilotOptions } from "../src/telegram.ts";
+import { createTelegram, redact, type TelegramApprovalOptions, type TelegramAutopilotOptions } from "../src/telegram.ts";
+import { createApprovals } from "../src/approvals.ts";
 import { createReplies } from "../src/replies.ts";
 import { createDashServer } from "../src/server.ts";
 import { CONTINUE_LABEL, CONTINUE_TEXT } from "../src/actions.ts";
@@ -144,7 +145,7 @@ const apiSettled = (check: () => boolean, label = "Bot API calls settled") => ev
 
 const resources: Array<() => void> = [];
 afterEach(() => { while (resources.length) resources.pop()!(); apiInFlight = new Set(); });
-function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: number }; sleep?: (ms: number) => Promise<void>; token?: string | undefined; snippetChars?: number; mode?: "input" | "turns" | "off"; seededQuestion?: boolean; pollStatus?: number; reportError?: (area: string, error: unknown) => void; repliesEnabled?: boolean; ttlMs?: number; topicsEnabled?: boolean; bindings?: { groupChatId: string; topics: Record<string, number | null> }; setTimer?: (fn: () => void, ms: number) => () => void; decisionsEnabled?: boolean; judgeEnabled?: boolean; observeReplies?: boolean; db?: DashDB; autopilot?: TelegramAutopilotOptions } = {}) {
+function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: number }; sleep?: (ms: number) => Promise<void>; token?: string | undefined; snippetChars?: number; mode?: "input" | "turns" | "off"; seededQuestion?: boolean; pollStatus?: number; reportError?: (area: string, error: unknown) => void; repliesEnabled?: boolean; ttlMs?: number; topicsEnabled?: boolean; bindings?: { groupChatId: string; topics: Record<string, number | null> }; setTimer?: (fn: () => void, ms: number) => () => void; decisionsEnabled?: boolean; judgeEnabled?: boolean; observeReplies?: boolean; db?: DashDB; autopilot?: TelegramAutopilotOptions; approvals?: TelegramApprovalOptions } = {}) {
   const topicsEnabled = options.topicsEnabled ?? false;
   const db = options.db ?? new DashDB(":memory:", { topicsEnabled, decisionsEnabled: options.decisionsEnabled, judgeEnabled: options.judgeEnabled });
   const bot = new FakeBot();
@@ -162,7 +163,7 @@ function fixture(options: { paired?: boolean; webhook?: string; clock?: { now: n
     // As in the server: a delivered reply's synthetic prompt reaches Telegram as a prompt event.
     send: options.observeReplies ? (dto, kind) => telegram.observe(dto, kind) : undefined }) : undefined;
   telegram = createTelegram({ db, apiBase: bot.base, fetch: trackedFetch, now: () => clock.now, replies, topicsEnabled, setTimer: options.setTimer,
-    autopilot: options.autopilot,
+    autopilot: options.autopilot, approvals: options.approvals,
     readToken: async () => options.token === undefined ? token : options.token,
     sleep: options.sleep ?? (async ms => { clock.now += ms; }), snippetChars: options.snippetChars, reportError: options.reportError });
   resources.push(() => { telegram.close(); replies?.close(); bot.close(); db.close(); });
@@ -4253,5 +4254,224 @@ describe("Telegram autopilot commands", () => {
     expect(await f.telegram.sendUrgent("intake","Synthetic urgent fallback",{inline_keyboard:[[{text:"Resume",callback_data:"ap:resume:1"}]]})).toBe(true);
     expect(sendCalls(f.bot)[0]!.body).toMatchObject({chat_id:String(group),parse_mode:"HTML"});
     expect(sendCalls(f.bot)[0]!.body).not.toHaveProperty("message_thread_id");
+  });
+});
+
+describe("Telegram remote approvals", () => {
+  const approvalInput = JSON.stringify({ command: "rm -rf build", description: "Clean the build" });
+  const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  const sessionKey = "synthetic-host|claude|session-1";
+  async function approvalFixture(options: Parameters<typeof fixture>[0] = {}) {
+    const clock = options.clock ?? { now: 1_000_000 };
+    let telegram: ReturnType<typeof createTelegram> | undefined;
+    const store = createApprovals({ now: () => clock.now, onChange: approval => telegram?.approvalChanged(approval) });
+    const acts: string[] = [];
+    // Stands in for the hub's audit write: while it fails, an answer is refused and nothing reaches the store.
+    let auditFails = false;
+    const approvals: TelegramApprovalOptions = {
+      get: id => store.get(id),
+      act: (id, action, actor) => {
+        acts.push(`${action}:${actor}`);
+        const approval = store.get(id);
+        if (!approval || approval.state !== "pending") return "not_pending";
+        if (auditFails) return "audit_failed";
+        return (action === "release" ? store.release({ id, key: approval.key, source: "telegram", actor })
+          : store.decide({ id, key: approval.key, decision: action, inputHash: approval.inputHash, source: "telegram", actor })).ok ? "done" : "not_pending";
+      },
+    };
+    const f = await pairedFixture({ ...options, clock, repliesEnabled: true, approvals });
+    telegram = f.telegram;
+    resources.push(() => store.close());
+    f.db.applyEvent({ host: "synthetic-host", harness: "claude", sessionId: "session-1", kind: "session_start", ts: clock.now, interactive: true });
+    let next = 0;
+    const register = (toolInput = approvalInput, overrides: Record<string, unknown> = {}) => {
+      const id = `${"p".repeat(42)}${"ABCDEFGHIJ"[next++]}`;
+      const result = store.register({ key: sessionKey, host: "synthetic-host", sessionId: "session-1", id, toolName: "Bash",
+        toolInput, inputHash: sha256(toolInput), cwd: "/synthetic/project", permissionMode: "default", timeoutMs: 60_000, ...overrides });
+      if (!result.ok) throw new Error(`approval refused: ${result.reason}`);
+      return id;
+    };
+    return { ...f, store, register, acts, failAudit: (fails: boolean) => { auditFails = fails; } };
+  }
+  const cardFor = (bot: FakeBot, id: string) => bot.sent.find(body =>
+    body.reply_markup?.inline_keyboard?.flat().some((button: { callback_data?: string }) => button.callback_data?.startsWith(`pa:${id}:`)));
+  const messageIdOf = (bot: FakeBot, body: Record<string, any>) => bot.sent.indexOf(body) + 1;
+  const tap = (f: { bot: FakeBot }, callbackId: string, data: string, messageId: number, chatId = chat) =>
+    f.bot.enqueueUpdate({ callback_query: { id: callbackId, from: { id: owner },
+      message: { message_id: messageId, chat: { id: chatId, type: chatId === chat ? "private" : "supergroup" } }, data } });
+  const answerFor = (bot: FakeBot, callbackId: string) =>
+    bot.calls.find(call => call.method === "answerCallbackQuery" && call.body.callback_query_id === callbackId)?.body.text as string | undefined;
+  const editsOf = (bot: FakeBot, messageId: number) =>
+    bot.calls.filter(call => call.method === "editMessageText" && call.body.message_id === messageId).map(call => call.body);
+
+  test("a card shows the request and Approve once decides it, once, as the owner", async () => {
+    const f = await approvalFixture();
+    const id = f.register();
+    await apiSettled(() => cardFor(f.bot, id) !== undefined, "approval card");
+    const card = cardFor(f.bot, id)!;
+    expect(card.chat_id).toBe(String(chat));
+    expect(card.reply_markup.inline_keyboard).toEqual([
+      [{ text: "Approve once", callback_data: `pa:${id}:a` }, { text: "Deny", callback_data: `pa:${id}:d` }],
+      [{ text: "Answer in terminal", callback_data: `pa:${id}:t` }],
+    ]);
+    const shown = visibleText(card.text);
+    expect(shown).toContain("Permission request");
+    expect(shown).toContain("synthetic-host · Bash · default mode");
+    expect(shown).toContain("/synthetic/project");
+    expect(shown).toContain(JSON.stringify(JSON.parse(approvalInput), null, 2));
+    expect(shown).not.toContain("Approve is not offered");
+
+    const messageId = messageIdOf(f.bot, card);
+    tap(f, "approve-1", `pa:${id}:a`, messageId);
+    await apiSettled(() => editsOf(f.bot, messageId).length === 1, "finished card");
+    expect(answerFor(f.bot, "approve-1")).toBe("Approval sent to Claude. If the terminal answered first, Claude ignores it.");
+    expect(f.acts).toEqual([`allow:telegram:${owner}`]);
+    expect(f.store.get(id)).toMatchObject({ state: "decided", decision: "allow", source: "telegram" });
+    const edit = editsOf(f.bot, messageId)[0]!;
+    expect(edit.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(visibleText(edit.text)).toEndWith("✅ Approved from Telegram");
+
+    tap(f, "approve-2", `pa:${id}:d`, messageId);
+    await apiSettled(() => answerFor(f.bot, "approve-2") !== undefined, "stale tap answer");
+    expect(answerFor(f.bot, "approve-2")).toBe("This approval is no longer pending.");
+    expect(f.acts).toHaveLength(1);
+    expect(f.store.get(id)).toMatchObject({ state: "decided", decision: "allow" });
+  });
+
+  test("Approve is withheld, even from a crafted tap, when the input is masked, hidden or too long", async () => {
+    const f = await approvalFixture();
+    const rlo = String.fromCodePoint(0x202e), zeroWidth = String.fromCodePoint(0x200b);
+    const cases = [
+      { input: JSON.stringify({ command: `curl -H ${"A1".repeat(25)} https://example.test` }), reason: "part of the input is masked as a possible secret" },
+      { input: JSON.stringify({ command: `cat notes${rlo}txt.sh` }), reason: "the input contains hidden or control characters" },
+      { input: approvalInput, cwd: `/synthetic/pro${zeroWidth}ject`, reason: "the input contains hidden or control characters" },
+      { input: JSON.stringify({ command: `echo ${"x".repeat(3001)}` }), reason: "the input is too long to show in full" },
+      { input: approvalInput, cwd: `/synthetic/${"A1".repeat(25)}`, reason: "the working directory is masked as a possible secret" },
+      { input: approvalInput, cwd: `/synthetic/${"d".repeat(250)}`, reason: "the working directory is too long to show in full" },
+      { input: approvalInput, cwd: "/synthetic/release\narchive", reason: "the working directory contains a line break or tab" },
+      { input: approvalInput, cwd: `/synthetic/release${String.fromCodePoint(0x2028)}archive`, reason: "the working directory contains a line break or tab" },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const id = f.register(item.input, item.cwd ? { cwd: item.cwd } : {});
+      await apiSettled(() => cardFor(f.bot, id) !== undefined, `withheld card ${index}`);
+      const card = cardFor(f.bot, id)!;
+      expect(card.reply_markup.inline_keyboard).toEqual([
+        [{ text: "Deny", callback_data: `pa:${id}:d` }], [{ text: "Answer in terminal", callback_data: `pa:${id}:t` }],
+      ]);
+      expect(visibleText(card.text)).toContain(`Approve is not offered here: ${item.reason}.`);
+      expect(card.text).not.toContain(rlo);
+      expect(card.text).not.toContain(zeroWidth);
+      expect(card.text).not.toContain("A1".repeat(25));
+      expect([...card.text].length).toBeLessThan(3600);
+      tap(f, `crafted-${index}`, `pa:${id}:a`, messageIdOf(f.bot, card));
+      await apiSettled(() => answerFor(f.bot, `crafted-${index}`) !== undefined, `crafted tap ${index}`);
+      expect(answerFor(f.bot, `crafted-${index}`)).toBe("Approve this one in the dash console or in the terminal.");
+      expect(f.store.get(id)?.state).toBe("pending");
+    }
+    expect(cardFor(f.bot, `${"p".repeat(42)}B`)!.text).toContain(String.fromCodePoint(0xfffd));
+    // A line break in the working directory is marked, not folded into a space that would show a different path.
+    for (const letter of ["G", "H"]) {
+      const text = visibleText(cardFor(f.bot, `${"p".repeat(42)}${letter}`)!.text);
+      expect(text).toContain(`/synthetic/release${String.fromCodePoint(0xfffd)}archive`);
+      expect(text).not.toContain("release archive");
+    }
+    expect(f.acts).toEqual([]);
+  });
+
+  test("a tap that cannot be recorded says so, sends nothing and leaves the card usable", async () => {
+    const f = await approvalFixture();
+    const id = f.register();
+    await apiSettled(() => cardFor(f.bot, id) !== undefined, "approval card");
+    const messageId = messageIdOf(f.bot, cardFor(f.bot, id)!);
+    f.failAudit(true);
+    tap(f, "audit-down", `pa:${id}:a`, messageId);
+    await apiSettled(() => answerFor(f.bot, "audit-down") !== undefined, "audit failure answer");
+    expect(answerFor(f.bot, "audit-down")).toBe("Dash could not record this answer, so nothing was sent. Try again, or answer in the console or the terminal.");
+    expect(f.store.get(id)?.state).toBe("pending");
+    expect(editsOf(f.bot, messageId)).toEqual([]);
+
+    f.failAudit(false);
+    tap(f, "audit-up", `pa:${id}:a`, messageId);
+    await apiSettled(() => editsOf(f.bot, messageId).length === 1, "finished card");
+    expect(answerFor(f.bot, "audit-up")).toBe("Approval sent to Claude. If the terminal answered first, Claude ignores it.");
+    expect(f.store.get(id)).toMatchObject({ state: "decided", decision: "allow", source: "telegram" });
+    expect(f.acts).toEqual([`allow:telegram:${owner}`, `allow:telegram:${owner}`]);
+  });
+
+  test("Deny and Answer in terminal act from a withheld card; stale or misdirected taps do nothing", async () => {
+    const f = await approvalFixture();
+    const denied = f.register(JSON.stringify({ command: `echo ${"x".repeat(3001)}` }));
+    const released = f.register();
+    await apiSettled(() => cardFor(f.bot, denied) !== undefined && cardFor(f.bot, released) !== undefined, "two cards");
+    const deniedId = messageIdOf(f.bot, cardFor(f.bot, denied)!), releasedId = messageIdOf(f.bot, cardFor(f.bot, released)!);
+    tap(f, "wrong-message", `pa:${denied}:d`, releasedId);
+    tap(f, "wrong-chat", `pa:${denied}:d`, deniedId, group);
+    tap(f, "unknown", `pa:${"q".repeat(43)}:d`, deniedId);
+    tap(f, "malformed", `pa:${denied}:x`, deniedId);
+    await apiSettled(() => ["wrong-message", "unknown", "malformed"].every(callback => answerFor(f.bot, callback) !== undefined), "stale answers");
+    for (const callback of ["wrong-message", "unknown", "malformed"]) expect(answerFor(f.bot, callback)).toBe("This approval is no longer pending.");
+    expect(f.acts).toEqual([]);
+
+    tap(f, "deny", `pa:${denied}:d`, deniedId);
+    tap(f, "release", `pa:${released}:t`, releasedId);
+    await apiSettled(() => editsOf(f.bot, deniedId).length === 1 && editsOf(f.bot, releasedId).length === 1, "finished cards");
+    expect(answerFor(f.bot, "deny")).toBe("Denial sent to Claude. If the terminal answered first, Claude ignores it.");
+    expect(answerFor(f.bot, "release")).toBe("Left for the terminal.");
+    expect(f.store.get(denied)).toMatchObject({ state: "decided", decision: "deny" });
+    expect(f.store.get(released)?.state).toBe("released");
+    expect(visibleText(editsOf(f.bot, deniedId)[0]!.text)).toEndWith("✖️ Denied from Telegram");
+    expect(visibleText(editsOf(f.bot, releasedId)[0]!.text)).toEndWith("↩️ Left for the terminal");
+  });
+
+  test("a card is finished when the console decides, the approval expires or the turn ends", async () => {
+    const f = await approvalFixture();
+    const fromConsole = f.register(), expiring = f.register(approvalInput, { timeoutMs: 10_000 }), resolved = f.register();
+    await apiSettled(() => [fromConsole, expiring, resolved].every(id => cardFor(f.bot, id) !== undefined), "three cards");
+    const idOf = (id: string) => messageIdOf(f.bot, cardFor(f.bot, id)!);
+    expect(f.store.decide({ id: fromConsole, key: sessionKey, decision: "allow", inputHash: sha256(approvalInput), source: "web", actor: "web:loopback" }).ok).toBe(true);
+    f.clock.now += 10_000;
+    f.store.sweep();
+    f.store.resolveSession(sessionKey);
+    await apiSettled(() => [fromConsole, expiring, resolved].every(id => editsOf(f.bot, idOf(id)).length === 1), "finished cards");
+    expect(visibleText(editsOf(f.bot, idOf(fromConsole))[0]!.text)).toEndWith("✅ Approved from the console");
+    expect(visibleText(editsOf(f.bot, idOf(expiring))[0]!.text)).toEndWith("⌛ Expired");
+    expect(visibleText(editsOf(f.bot, idOf(resolved))[0]!.text)).toEndWith("No longer pending");
+    for (const id of [fromConsole, expiring, resolved]) expect(editsOf(f.bot, idOf(id))[0]!.reply_markup).toEqual({ inline_keyboard: [] });
+  });
+
+  test("a card waiting behind another send is held back once the chat is muted", async () => {
+    const f = await approvalFixture();
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    f.bot.beforeSend = async () => { f.bot.beforeSend = undefined; await held; };
+    const first = f.register();
+    await eventually(() => cardFor(f.bot, first) !== undefined, "first card in flight");
+    const second = f.register();
+    await Bun.sleep(20);
+    f.db.setSetting("telegram.mute_until", String(f.clock.now + 60_000));
+    release();
+    await apiSettled(() => true);
+    await Bun.sleep(50);
+    await apiSettled(() => true);
+    expect(cardFor(f.bot, second)).toBeUndefined();
+    expect(f.bot.sent.filter(body => JSON.stringify(body).includes("pa:"))).toHaveLength(1);
+    expect(f.store.get(second)?.state).toBe("pending");
+  });
+
+  test("no card is sent with snippets off, while muted or for a non-interactive session", async () => {
+    const quiet = await approvalFixture({ snippetChars: 0 });
+    quiet.register();
+    const muted = await approvalFixture();
+    muted.db.setSetting("telegram.mute_until", String(muted.clock.now + 60_000));
+    muted.register();
+    const headless = await approvalFixture();
+    headless.db.sqlite.query("UPDATE sessions SET interactive=0 WHERE key=?").run(sessionKey);
+    headless.register();
+    await Bun.sleep(50);
+    await apiSettled(() => true);
+    for (const f of [quiet, muted, headless]) {
+      expect(f.bot.sent.filter(body => JSON.stringify(body).includes("pa:"))).toEqual([]);
+      expect(f.store.pendingFor(sessionKey)).toHaveLength(1);
+    }
   });
 });

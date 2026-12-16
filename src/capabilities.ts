@@ -1,3 +1,4 @@
+import type { ApprovalDTO } from "./approvals.ts";
 import type { SessionDTO } from "./db.ts";
 import type { CodexAction } from "./normalize.ts";
 
@@ -19,7 +20,8 @@ export type SessionCapabilities = {
   };
   delivery: { status: "observed" | "unknown" | "unavailable"; reason: string; observedAt?: number; expiresAt?: number; protocol?: DeliveryProtocol };
 };
-export type SessionWithCapabilities = SessionDTO & { capabilities: SessionCapabilities };
+// approvals is present only while remote approvals are enabled (DASH_APPROVALS=1).
+export type SessionWithCapabilities = SessionDTO & { capabilities: SessionCapabilities; approvals?: ApprovalDTO[] };
 export type CapabilitySession = Pick<SessionDTO, "key" | "harness" | "status" | "needsReason" | "codexControl">;
 export type MessageRefusalReason = "disabled" | "invalid_key" | "session_ended" | "claude_dialog" | "omp_approval" | "agy_dialog" | "codex_disabled" | "codex_not_owned";
 
@@ -72,7 +74,7 @@ function codexControlCapability(session: CapabilitySession, codexEnabled: boolea
 }
 
 export function sessionCapabilities(session: CapabilitySession, enabled: boolean, observation: DeliveryObservation | undefined, now: number,
-  codexEnabled = false): SessionCapabilities {
+  codexEnabled = false, approvalsEnabled = false): SessionCapabilities {
   const refusal = messageRefusalReason(session, enabled, codexEnabled, session.harness === "codex" ? "turn/start" : undefined);
   const message: CapabilityAction = refusal ? {
     status: "unavailable",
@@ -125,7 +127,10 @@ export function sessionCapabilities(session: CapabilitySession, enabled: boolean
       structuredQuestion,
       approve: codexDialog
         ? unavailable("Codex approvals are surfaced, but Dash never grants them; answer approval requests in the Codex session.", "codex_approval_unsupported")
-        : unavailable("Dash does not expose a remote approval control; answer native prompts in the session."),
+        : approvalsEnabled && session.harness === "claude" && session.status !== "ended"
+          // The hub cannot see which hosts installed the hook, so support is unknown until a request arrives.
+          ? { status: "unknown", code: "claude_approval_opt_in", reason: "Claude permission prompts can be answered from Dash when this host's Claude hooks were installed with --remote-approvals; pending requests appear on the session card. Otherwise answer in Claude Code or Remote Control." }
+          : unavailable("Dash does not expose a remote approval control; answer native prompts in the session."),
       interrupt: session.harness === "codex"
         ? codexControlCapability(session, codexEnabled, enabled, "turn/interrupt")
         : unavailable("Dash does not expose a remote interrupt control."),

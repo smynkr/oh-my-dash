@@ -11,6 +11,7 @@ import { topicFor, type TopicBindings } from "./projects.ts";
 import { redact, redactSpan } from "./redact.ts";
 import { escapeHtml, formatTelegramContent } from "./telegram-format.ts";
 import { AUTOPILOT_DELAY_CHOICES } from "./autopilot-store.ts";
+import { approvalPreview, hasDeceptiveCharacters, replaceDeceptive, type Approval } from "./approvals.ts";
 export { redact } from "./redact.ts";
 
 type Mode = "input" | "turns" | "off";
@@ -63,7 +64,14 @@ export interface TelegramOptions {
   topicsEnabled?: boolean;
   setTimer?: (fn: () => void, ms: number) => () => void;
   autopilot?: TelegramAutopilotOptions;
+  approvals?: TelegramApprovalOptions;
 }
+/** The hub's remote-approval store, as Telegram's Approve / Deny / Terminal buttons need it. */
+export type TelegramApprovalOptions = {
+  get(id: string): Approval | undefined;
+  /** `audit_failed`: the answer could not be audited, so nothing happened and the request is still pending. */
+  act(id: string, action: "allow" | "deny" | "release", actor: string): "done" | "not_pending" | "audit_failed";
+};
 export type TelegramAutopilotGoal = { id:number; sessionKey:string; project:string; goalText:string; status:string; delayMin:number|null;
   turnsUsed:number; maxTurns:number };
 export type TelegramAutopilotDecision = { id:number; sessionKey:string; project:string; goalId:number; status:string; gateRule:string|null;
@@ -110,6 +118,13 @@ const pickerCode = /^c:([0-9a-z]{1,8}):([0-9a-z]{1,6}):([0-7]|i|x)$/, ideaCode =
 const PICKER_ROWS = 8;
 const cpClip = (text: string, cap: number) => { const cps = [...text]; return cps.length <= cap ? text : `${cps.slice(0, cap - 1).join("")}…`; };
 const questionCode = /^q:([A-Za-z0-9_-]{8,43}):(0|[1-9]\d?):(c|s|x|0|[1-9]\d?)$/;
+const approvalCode = /^pa:([A-Za-z0-9_-]{43}):([adt])$/;
+// Approve is offered in Telegram only when the whole input fits on the card unmasked.
+const APPROVAL_PREVIEW_CHARS = 3000;
+const APPROVAL_CWD_CHARS = 200;
+// Line breaks and tabs in a working directory. They are not hidden characters, but on one card line they would make
+// a path read as a different one, so they withhold Approve and show as marks.
+const CWD_BREAKS = /[\t\n\u2028\u2029]/u, CWD_BREAKS_ALL = new RegExp(CWD_BREAKS.source, "gu");
 const outcomeLine: Record<Outcome, string> = { delivered: "✅ Delivered", expired: "⌛ Expired", cancelled: "✖️ Cancelled" };
 const flat = (text: string) => text.replace(/\r\n|[\r\n\u2028\u2029]/g, " ");
 // A stored title or label at its cap may end inside a token the cap cut, which redact() can no longer recognize;
@@ -1281,6 +1296,101 @@ export function createTelegram(opts: TelegramOptions) {
     sendChain = next.catch(error => report("telegram question keyboard", error));
     void next.catch(() => {});
   };
+  // Remote approval cards: one message per pending Claude permission prompt, edited when the prompt ends.
+  type ApprovalCard = { id: string; key: string; epoch: number; text: string; approvable: boolean;
+    sent?: SentMessage; ended?: string };
+  const approvalCards = new Map<string, ApprovalCard>();
+  const approvalEnding = (approval: Approval) =>
+    approval.state === "decided" ? `${approval.decision === "allow" ? "✅ Approved" : "✖️ Denied"} from ${approval.source === "telegram" ? "Telegram" : "the console"}` :
+    approval.state === "released" ? "↩️ Left for the terminal" :
+    approval.state === "expired" ? "⌛ Expired" : "No longer pending";
+  const finishApprovalCard = (card: ApprovalCard) => {
+    approvalCards.delete(card.id);
+    const sent = card.sent;
+    if (!sent) return;
+    const next = sendChain.then(async () => {
+      if (!token || !base) return;
+      const delay = Math.max(0, 1000 - (now() - lastSendAt));
+      if (delay) await wait(delay);
+      if (!token || !base) return;
+      lastSendAt = now();
+      await call("editMessageText", { chat_id: sent.chatId, message_id: sent.messageId, parse_mode: "HTML",
+        text: `${card.text}\n\n<b>${escapeHtml(card.ended ?? "No longer pending")}</b>`, reply_markup: { inline_keyboard: [] } });
+    });
+    sendChain = next.catch(error => report("telegram approval cleanup", error));
+    void next.catch(() => {});
+  };
+  const approvalChanged = (approval: Approval) => {
+    if (!opts.approvals) return;
+    const existing = approvalCards.get(approval.id);
+    if (approval.state !== "pending") {
+      if (!existing) return;
+      existing.ended = approvalEnding(approval);
+      // A card still on its way is finished once its send settles.
+      if (existing.sent) finishApprovalCard(existing);
+      return;
+    }
+    if (existing) return;
+    const dto = db.getSession(approval.key);
+    if (!replies || !dto || !isHarness(dto) || snippetChars === 0 || isMuted(dto.key) || !paired() ||
+        ["disabled", "webhook_conflict", "poll_conflict"].includes(state)) return;
+    const destination = destinationForProject(dto.project);
+    if (!destination || destinationMode(destination) === "off") return;
+    const preview = approvalPreview(approval.toolInput), masked = redact(preview);
+    // The working directory goes through the same redaction as every other text Dash sends to Telegram. Its line breaks
+    // and tabs are kept and shown as marks, never folded into spaces, so a path cannot read as a different one.
+    const cwd = approval.cwd ?? "", maskedCwd = redact(cwd);
+    // Approve needs the owner to see exactly what runs: everything shown, nothing masked, nothing hidden or reordered.
+    const withheld = [...preview].length > APPROVAL_PREVIEW_CHARS ? "the input is too long to show in full" :
+      masked !== preview ? "part of the input is masked as a possible secret" :
+      [...cwd].length > APPROVAL_CWD_CHARS ? "the working directory is too long to show in full" :
+      maskedCwd !== cwd ? "the working directory is masked as a possible secret" :
+      hasDeceptiveCharacters(preview) || hasDeceptiveCharacters(cwd) ? "the input contains hidden or control characters" :
+      CWD_BREAKS.test(cwd) ? "the working directory contains a line break or tab" : null;
+    const shown = cpClip(replaceDeceptive(masked, () => "�"), APPROVAL_PREVIEW_CHARS);
+    const text = [
+      `<b>🔐 Permission request · ${escapeHtml(cpClip(dto.displayName, 60))}</b>`,
+      `${escapeHtml(dto.host)} · <code>${escapeHtml(approval.toolName)}</code>${approval.permissionMode ? ` · ${escapeHtml(approval.permissionMode)} mode` : ""}`,
+      ...(cwd ? [`<code>${escapeHtml(cpClip(replaceDeceptive(maskedCwd, () => "�").replace(CWD_BREAKS_ALL, "�"), APPROVAL_CWD_CHARS))}</code>`] : []),
+      `<pre>${escapeHtml(shown)}</pre>`,
+      ...(withheld ? [`Approve is not offered here: ${withheld}. Approve it in the dash console or in the terminal.`] : []),
+    ].join("\n");
+    const card: ApprovalCard = { id: approval.id, key: approval.key, epoch: pairEpoch, text, approvable: withheld === null };
+    approvalCards.set(card.id, card);
+    const keyboard = { inline_keyboard: [
+      [...(card.approvable ? [{ text: "Approve once", callback_data: `pa:${card.id}:a` }] : []), { text: "Deny", callback_data: `pa:${card.id}:d` }],
+      [{ text: "Answer in terminal", callback_data: `pa:${card.id}:t` }],
+    ] };
+    void (async () => {
+      const sent = await queueSend(destination, text, keyboard, undefined, false,
+        // Checked again when the card's turn to send comes: a mute or a topic switched off meanwhile still holds it back.
+        () => !card.ended && card.epoch === pairEpoch && paired() && !isMuted(card.key) && destinationMode(destination) !== "off");
+      if (!sent) { approvalCards.delete(card.id); return; }
+      card.sent = sent;
+      if (card.ended) finishApprovalCard(card);
+    })().catch(error => { approvalCards.delete(card.id); report("telegram approval", error); });
+  };
+  const handleApprovalCallback = async (callback: TelegramCallback, chatId: string, data: string) => {
+    const match = approvalCode.exec(data), card = match ? approvalCards.get(match[1]!) : undefined;
+    const callbackThread = callback.message?.message_thread_id === 1 ? null : callback.message?.message_thread_id ?? null;
+    if (!match || !card || !card.sent || card.ended || card.epoch !== pairEpoch || card.sent.chatId !== chatId ||
+        card.sent.messageId !== callback.message?.message_id || card.sent.threadId !== callbackThread) {
+      await answerCallback(callback, "This approval is no longer pending."); return;
+    }
+    const action = match[2] === "a" ? "allow" : match[2] === "d" ? "deny" : "release";
+    if (action === "allow" && !card.approvable) {
+      await answerCallback(callback, "Approve this one in the dash console or in the terminal."); return;
+    }
+    const outcome = opts.approvals?.act(card.id, action, `telegram:${userId}`) ?? "not_pending";
+    if (outcome === "audit_failed") {
+      await answerCallback(callback, "Dash could not record this answer, so nothing was sent. Try again, or answer in the console or the terminal."); return;
+    }
+    if (outcome !== "done") {
+      await answerCallback(callback, "This approval is no longer pending."); return;
+    }
+    await answerCallback(callback, action === "release" ? "Left for the terminal." :
+      `${action === "allow" ? "Approval" : "Denial"} sent to Claude. If the terminal answered first, Claude ignores it.`);
+  };
   const handleQuestionCallback = async (callback: TelegramCallback, chatId: string, data: string) => {
     const match = questionCode.exec(data), messageId = callback.message?.message_id;
     if (!match || messageId === undefined) { await answerCallback(callback, "Expired"); return; }
@@ -2008,6 +2118,7 @@ export function createTelegram(opts: TelegramOptions) {
     if (!privateDm && !boundGroup) return;
     if (callback.data?.startsWith("ap:")) { await handleAutopilotCallback(callback,callbackChatId,callback.data,bindings); return; }
     if (callback.data?.startsWith("q:")) { await handleQuestionCallback(callback, callbackChatId, callback.data); return; }
+    if (callback.data?.startsWith("pa:")) { await handleApprovalCallback(callback, callbackChatId, callback.data); return; }
     if (callback.data?.startsWith("d:")) { await handleCard(callback, callbackChatId, callback.data); return; }
     if (callback.data?.startsWith("c:")) { await handlePicker(callback, callbackChatId, callback.data); return; }
     if (callback.data?.startsWith("i:")) { await handleIdea(callback, callbackChatId, callback.data); return; }
@@ -2075,7 +2186,7 @@ export function createTelegram(opts: TelegramOptions) {
       void run();
     },
     close() { running = false; stopAlertTimer(); stopAlertTimer = () => {}; abort.abort(); queue.length = 0; token = undefined; suggestionEditPrompts.clear(); },
-    observe, observeDecisions, health, info, unpair, replyOutcome, sendUrgent,
+    observe, observeDecisions, health, info, unpair, replyOutcome, sendUrgent, approvalChanged,
     autopilotEscalation,autopilotSuggestion,autopilotPending,autopilotSent,autopilotDone,
   };
 }

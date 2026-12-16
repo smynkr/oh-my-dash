@@ -191,4 +191,94 @@ describe("deploy-remote.sh", () => {
     expect(uninstall.exitCode).toBe(0);
     expect(sshWasCalled).toBe(false);
   });
+
+  // Runs the script with --apply against a fake ssh that records each remote command, then executes the recorded
+  // Claude hook command under a fake zsh and bun, so the test sees the installer argv the remote machine would get.
+  async function installerRuns(options: string[]) {
+    const fakeBin = join(scratch, "bin");
+    const home = join(scratch, "home");
+    const sshLog = join(scratch, "ssh-commands");
+    const bunLog = join(scratch, "bun-argv");
+    await mkdir(fakeBin, { recursive: true });
+    await mkdir(join(home, ".local/share/dash"), { recursive: true });
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude/settings.canonical.json"), "{}\n");
+    await writeFile(join(fakeBin, "ssh"), `#!/bin/sh\ncat >/dev/null\nprintf '%s\\0' "$2" >> '${sshLog}'\n`);
+    await writeFile(join(fakeBin, "zsh"), `#!/bin/sh\nshift\nexec /bin/sh -c "$1"\n`);
+    await writeFile(join(fakeBin, "bun"), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done >> '${bunLog}'\nprintf '%s\\n' '--end--' >> '${bunLog}'\n`);
+    for (const tool of ["ssh", "zsh", "bun"]) await chmod(join(fakeBin, tool), 0o755);
+    const env = { ...process.env, DASH_HUB: "hub.example:4777", HOME: home, PATH: `${fakeBin}:${process.env.PATH ?? ""}` };
+
+    const deploy = Bun.spawn(["/bin/bash", join(process.cwd(), "scripts/deploy-remote.sh"),
+      "user@192.0.2.10", "workstation", "--apply", ...options], { cwd: process.cwd(), env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [, stderr, exitCode] = await Promise.all([
+      new Response(deploy.stdout).text(), new Response(deploy.stderr).text(), deploy.exited]);
+    expect(exitCode).toBe(0);
+
+    const commands = (await readFile(sshLog, "utf8")).split("\0").filter(Boolean);
+    const claude = commands.filter((command) => command.includes("install-claude-hooks.ts"));
+    expect(claude).toHaveLength(1);
+    const remote = Bun.spawn(["/bin/sh", "-c", claude[0]!], { cwd: home, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(await remote.exited).toBe(0);
+    const runs = (await readFile(bunLog, "utf8")).split("--end--\n").filter(Boolean).map((run) => run.trimEnd().split("\n"));
+    return { runs, stderr };
+  }
+
+  const base = ["run", "scripts/install-claude-hooks.ts"];
+  const connection = ["--url", "https://hub.example:4777/ingest/claude", "--reply-base", "https://hub.example:4777", "--host", "workstation"];
+
+  test("passes Claude hook options to both installer runs on the remote machine", async () => {
+    const options = ["--remote-approvals", "--approval-timeout-ms", "600000", "--remote-questions",
+      "--question-timeout-ms", "90000", "--no-reply", "--autopilot"];
+    const { runs, stderr } = await installerRuns(options);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toEqual([...base, ...connection, ...options]);
+    expect(runs[1]!.slice(0, 2)).toEqual(base);
+    expect(runs[1]![2]).toBe("--settings");
+    expect(runs[1]![3]!.endsWith("/.claude/settings.canonical.json")).toBe(true);
+    expect(runs[1]!.slice(4)).toEqual([...connection, ...options]);
+    expect(stderr).not.toContain("no Claude hook options given");
+  });
+
+  test("without options it installs the plain hooks and says opt-ins are not kept", async () => {
+    const { runs, stderr } = await installerRuns([]);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toEqual([...base, ...connection]);
+    expect(runs[1]!.slice(4)).toEqual(connection);
+    expect(stderr).toContain("no Claude hook options given");
+    expect(stderr).toContain("workstation's Claude hooks are reinstalled without remote questions, remote approvals or autopilot");
+  });
+
+  test("refuses options it does not forward before contacting the remote machine", async () => {
+    const fakeBin = join(scratch, "bin");
+    const sshMarker = join(scratch, "ssh-called");
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(join(fakeBin, "ssh"), `#!/bin/sh\nprintf called > '${sshMarker}'\n`);
+    await chmod(join(fakeBin, "ssh"), 0o755);
+    const cases: Array<[string[], string]> = [
+      [["--python3", "/usr/bin/python3"], "Usage:"],
+      [["--remote-approvals;", "--apply"], "Usage:"],
+      [["--approval-timeout-ms"], "--approval-timeout-ms needs a whole number of milliseconds"],
+      [["--approval-timeout-ms", "--apply"], "--approval-timeout-ms needs a whole number of milliseconds"],
+      [["--question-timeout-ms", "9e4"], "--question-timeout-ms needs a whole number of milliseconds"],
+      [["--question-timeout-ms", "1;id"], "--question-timeout-ms needs a whole number of milliseconds"],
+      [["--autopilot-dialogs", "--remote-questions", "--apply"], "--autopilot-dialogs cannot be combined with --remote-questions"],
+      [["--uninstall", "--remote-approvals", "--apply"], "Claude hook options do not apply to --uninstall"],
+    ];
+    for (const [args, message] of cases) {
+      const proc = Bun.spawn(["/bin/bash", join(process.cwd(), "scripts/deploy-remote.sh"), "user@192.0.2.10", "workstation", ...args], {
+        cwd: process.cwd(),
+        env: { ...process.env, DASH_HUB: "hub.example:4777", PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect({ args, exitCode }).toEqual({ args, exitCode: 2 });
+      expect(stdout + stderr).toContain(message);
+    }
+    let sshWasCalled = false;
+    try { await stat(sshMarker); sshWasCalled = true; }
+    catch { /* Every refusal must happen before remote access. */ }
+    expect(sshWasCalled).toBe(false);
+  });
 });

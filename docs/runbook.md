@@ -263,6 +263,7 @@ Collector flags live in `EnvironmentVariables` in the collector plist. Codex sou
 | `DASH_AUTOPILOT=1` | Runtime goals require this, `DASH_REPLIES=1`, and the stored `settings.autopilot.enabled` switch ON (it starts OFF); this environment flag is a hard veto. |
 | `DASH_AUTOPILOT_GRACE_S` | Wait before a goal evaluates a turn; default `45` seconds, accepted `0`–`120` (invalid values use the default). |
 | `DASH_AUTOPILOT_CONCURRENCY` | Concurrent goal evaluations; default `2`, accepted `1`–`2` (invalid values use the default). |
+| `DASH_APPROVALS=1` | Lets the dashboard and the paired Telegram bot answer Claude permission prompts; requires `DASH_REPLIES=1` and the installer's `--remote-approvals` hook on each Mac. Off by default; see [Optional Claude permission approvals on macOS](#optional-claude-permission-approvals-on-macos). |
 | `DASH_DIALOGS=1` | Enables gated blocking Claude questions only with `DASH_AUTOPILOT=1`, `DASH_REPLIES=1`, and complete E3/E4/E5 owner evidence; otherwise questions release to Claude. |
 | `DASH_DIALOGS_E3_PASS=1` | Owner attestation after the E3 scratch test described below; unset by default. |
 | `DASH_DIALOGS_E4_PASS=1` | Owner attestation after the E4 scratch test described below; unset by default. |
@@ -345,7 +346,7 @@ Rules that apply to every reply:
 - **Receipt states.** **Queued** waits for a safe point. **Sending** is an uncommitted lease and can still be cancelled. **Committed** can no longer be cancelled, and it does not prove that the agent acted on it. **Delivered** records transport delivery, not task completion. **Expired** means an item passed its queue deadline before delivery. A queued Codex control with `codexControlStatus: expired` was not dispatched; an expired committed Codex control with `codexControlStatus: unknown` has an ambiguous outcome after `ack_timeout`, `request_timeout` or `request_interrupted`. **Cancelled** means the reply will not be sent. Cancel is offered only for queued or uncommitted replies.
 - **omp.** The extension calls `/reply/commit` immediately before injecting a leased reply. A cancellation or stale turn detected before commit prevents the send. After commit, the extension cannot recall an injection that may have started, and it does not resend an uncertain one. Restart already running omp sessions after an update so they load the commit-capable extension.
 - **Claude.** Replies reach Claude through the Stop-hook waiter that the hook installer adds; omit `--no-reply` to keep it. A session receives a reply only while it is idle at its turn. The waiter exits when the hub returns 404.
-- **Still terminal-only.** Claude permission prompts, questions and elicitation dialogs, and omp tool approvals still need an answer in the terminal or Remote Control.
+- **Still terminal-only.** Claude permission prompts (unless [remote approvals](#optional-claude-permission-approvals-on-macos) are on), questions (unless [remote question answers](#optional-claude-question-answers-on-macos) are on), elicitation dialogs and omp tool approvals still need an answer in the terminal or Remote Control.
 - **Browser updates.** Reply changes arrive over SSE as `event: reply` with only `key`, `replyId`, `state` and `source`.
 - **Write gate.** Every browser `POST /api/*` must send the same-origin `Origin` header and `Content-Type: application/json`. A missing or foreign origin returns 403, and a non-JSON body returns 415. This is CSRF protection, not authentication: any process running as the owner can send those headers or write the database. Keep the loopback collector on a trusted machine.
 
@@ -447,6 +448,41 @@ For verification, use temporary settings/helper paths and an isolated hub with e
 
 To disable only remote questions, rerun the installer with your same connection/settings paths **without** `--remote-questions`; it removes the managed question hook and installed helper copy while preserving other Dash integration. The checkout's source helper, including a path resolving to it through a symlink, is never overwritten or removed. Use `--uninstall` to remove all Dash hooks instead. Backups are timestamped beside changed settings/helpers; restoring an old backup can overwrite intervening user changes, so prefer the managed uninstall.
 
+### Optional Claude permission approvals on macOS
+
+When a Claude Code session stops at a permission prompt, this mode lets you answer it from the dashboard or the paired Telegram bot as well as in the terminal. The terminal prompt stays open, and the first answer wins. It needs an interactive Claude CLI on a Mac set up with this installer, and a Claude Code version with [`PermissionRequest` hooks](https://code.claude.com/docs/en/hooks). Windows clients and Antigravity, omp and Codex prompts are not covered. Claude Code's own [Remote Control](https://code.claude.com/docs/en/remote-control) answers prompts from the Claude app with no setup here; you can use both.
+
+On the collector, set `DASH_APPROVALS=1` together with `DASH_REPLIES=1`, reload, and check that `/healthz` reports `approvals.enabled: true`. Then opt in on each Mac. Pass every Dash option you already use (`--remote-questions`, `--no-reply`, the autopilot options, and on a remote machine `--url`, `--host` and `--reply-base`): an option you leave out is removed.
+
+```sh
+cd "$HOME/.local/share/dash"
+bun run scripts/install-claude-hooks.ts --settings "$HOME/.claude/settings.json" \
+  --remote-approvals --approval-timeout-ms 900000 --dry-run
+bun run scripts/install-claude-hooks.ts --settings "$HOME/.claude/settings.json" \
+  --remote-approvals --approval-timeout-ms 900000
+```
+
+This adds a `PermissionRequest` hook with no matcher that runs `~/.local/share/dash/scripts/claude-approval.py`; override the path with `--approval-helper` (absolute). The installer refuses to overwrite a file at that path that is not a Dash approval helper. `--approval-timeout-ms` (10000–3600000, default 900000) is how long the helper waits for a remote answer; the dashboard and Telegram stop accepting answers 5 seconds before that, so an accepted answer always reaches a waiting helper. The hook's own timeout is 10 seconds longer. Start a fresh Claude session after changing hooks.
+
+Answering:
+
+- **Dashboard.** The session card lists each pending request with its tool, permission mode, working directory and full input, and offers **Approve once**, **Deny** and **Answer in terminal**. Hidden and control characters are written out as `[U+XXXX]`, and so are line breaks and tabs in the working directory, which keeps its spaces exactly as they are.
+- **Telegram.** A 🔐 **Permission request** card goes to the session's destination under the same conditions as question cards: the bot is paired, the destination is not set to `off`, the session is not muted, and `DASH_TELEGRAM_SNIPPET_CHARS` is not `0`. **Approve once** is offered only when the whole input fits on the card (3,000 characters), the working directory is at most 200 characters, nothing in either was masked as a possible secret, neither contains hidden or control characters, and the working directory has no line break or tab. Otherwise the card says why; approve that request in the dashboard or the terminal. If Dash cannot record an answer, the tap says so and nothing is sent; the request stays pending. A card still waiting to send when you mute the chat or switch its destination off is not sent.
+- There is no "always allow" and no batch approval. Each answer covers one prompt.
+
+Behaviour:
+
+- Answering **No** in the terminal withdraws the remote request at once. Answering **Yes** in the terminal is not visible to Dash: the request stays listed until the turn ends (the next prompt, response, error or session end), and a remote answer in that window has no effect.
+- Any failure (hub unreachable, timeout, hub restart, flag off) leaves the terminal prompt as the only way to answer. The hook never denies a request because something failed.
+- Pending requests are kept in memory only, so a hub restart forgets them. At most 8 are pending per session and 64 in all; an input over 64 KiB is terminal-only.
+- Each remote answer is written to the reply audit log before it takes effect, with outcome `approval_allow`, `approval_deny` or `approval_release`, the tool name and the first 16 hex digits of the input's SHA-256, never the input itself. If that write fails, the answer is refused and the request stays pending.
+- `/healthz` `approvals` counts pending, registered, decided, delivered, released, cancelled, expired, resolved and refused requests.
+- On a remote machine the helper sends its `--host` label, which must be the label bound to that machine in `DASH_ALLOWED_PEERS`. When you deploy with `scripts/deploy-remote.sh`, pass `--remote-approvals` and your other installer options to it on every run (see the remote Mac section).
+
+For verification, use temporary settings and an isolated hub as described for questions. In a scratch directory, start Claude in default permission mode with the temporary settings and ask it to run a harmless command that needs permission. Approve one request from the dashboard, deny one from a dedicated test bot, and answer one in the terminal; check that Claude follows each answer and that the old controls disappear.
+
+To roll back, clear `DASH_APPROVALS` and reload: the helper then gets 404, prints nothing, and every prompt is answered in the terminal. To remove the hook, rerun the installer with your other options but without `--remote-approvals`; it removes the hook and the installed helper copy.
+
 ### Project rules and Telegram topics
 
 Set `DASH_TG_TOPICS=1` and reload to show **Project rules**. Rules match a session's working directory in order; the first matching regular expression chooses its project label. Use the path preview before saving rule edits. The initial rules use generic examples for a service directory, dot-prefixed triage directory, temporary-volume prefix and Documents folder; replace them with patterns appropriate to your own paths. Project rules and stored session paths are local data.
@@ -511,6 +547,8 @@ cd "$HOME/.local/share/dash"
 DASH_HUB="hub.example.ts.net:4777" bash scripts/deploy-remote.sh user@remote.example laptop-label
 DASH_HUB="hub.example.ts.net:4777" bash scripts/deploy-remote.sh user@remote.example laptop-label --apply
 ```
+
+Add the Claude hook options that Mac uses after the label: `--remote-questions`, `--remote-approvals`, `--no-reply`, `--autopilot`, `--autopilot-dialogs`, `--question-timeout-ms <ms>` and `--approval-timeout-ms <ms>`. The script passes them to both installer runs on the remote (`~/.claude/settings.json`, and `~/.claude/settings.canonical.json` when it exists) and refuses any other option. The installer removes every option it is not given, so pass the same options on every deploy; a run without any prints a note saying the remote's hooks are reinstalled without them. For example, `DASH_HUB="hub.example.ts.net:4777" bash scripts/deploy-remote.sh user@remote.example laptop-label --remote-approvals --apply`.
 
 The label must match that device's `label=IP` entry in the hub plist. Remote installs require SSH and the remote Mac's Bun and agent tools. To remove only those remote integrations, use the same SSH target and label with `--uninstall`; first run without `--apply` to preview, then apply. Windows uses the native client installer below, not this macOS remote deployment script.
 

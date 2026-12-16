@@ -18,6 +18,8 @@ import { fenceMatch, type FenceMatch } from "./autopilot-fence.ts";
 import { redact } from "./redact.ts";
 import { createAutopilotDialogs, autopilotDialogHookResponse, type AskHookRegistration } from "./autopilot-dialogs.ts";
 import { createSnapshotter, snapshotSettings } from "./snapshot.ts";
+import { APPROVAL_ID, APPROVAL_RESOLVE_GRACE_MS, createApprovals, type Approval, type ApprovalStore } from "./approvals.ts";
+import { createAudit } from "./audit.ts";
 
 export const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 // DASH_ROOT lets a `bun build --compile` binary (where import.meta.dir is virtual) find public/ and node_modules/.
@@ -229,14 +231,18 @@ export function createDashServer(options: ServerOptions = {}) {
   let autopilotController: AutopilotController | undefined;
   let autopilotJudge: Judge | undefined;
   let replies: ReturnType<typeof createReplies> | undefined;
+  // Remote answers to Claude permission prompts (docs/spec/design-remote-approvals.md); in memory only.
+  let approvals: ApprovalStore | undefined;
+  let approvalEmitSuppressed = false;
   const withCapabilities = (dto: SessionDTO): SessionWithCapabilities => ({
     ...dto,
-    capabilities: sessionCapabilities(dto, decisionsEnabled, replies?.deliveryObservation(dto.key), now(), codexEnabled),
+    capabilities: sessionCapabilities(dto, decisionsEnabled, replies?.deliveryObservation(dto.key), now(), codexEnabled, approvals !== undefined),
+    ...(approvals ? { approvals: approvals.pendingFor(dto.key) } : {}),
   });
   const emitSession = (dto: SessionDTO, force = false) => {
     const session = withCapabilities(dto);
     const { actions, delivery } = session.capabilities;
-    const semantic = JSON.stringify({ ...dto, capabilities: { actions, delivery } });
+    const semantic = JSON.stringify({ ...dto, capabilities: { actions, delivery }, approvals: session.approvals?.map(approval => approval.id) });
     if (!force && lastDto.get(dto.key) === semantic) return false;
     lastDto.set(dto.key, semantic);
     const serialized = JSON.stringify(session);
@@ -268,6 +274,17 @@ export function createDashServer(options: ServerOptions = {}) {
     // Let Telegram see the actual event before DTO dedupe, without inferring
     // errors from a DTO's potentially stale lastError field.
     if (eventKind === "error") telegram?.observe(dto, eventKind);
+    // A turn boundary or an ended session means no earlier permission prompt can still be open. Events can
+    // arrive slightly out of order, so a boundary resolves only approvals registered a little before it.
+    // The emission below carries the change, so the store's own emission is held back here.
+    if (approvals && dto.harness === "claude") {
+      approvalEmitSuppressed = true;
+      try {
+        if (dto.status === "ended") approvals.resolveSession(dto.key);
+        else if (eventKind === "prompt" || eventKind === "response" || eventKind === "error" || eventKind === "session_end")
+          approvals.resolveSession(dto.key, now() - APPROVAL_RESOLVE_GRACE_MS);
+      } finally { approvalEmitSuppressed = false; }
+    }
     replies?.observe(dto);
     autopilotController?.onSessionChange(dto,eventKind);
     if (dto.status === "needs_input" &&
@@ -282,6 +299,7 @@ export function createDashServer(options: ServerOptions = {}) {
   };
   const heartbeat = setInterval(() => {
     for (const client of [...clients]) try { client.enqueue(encoder.encode(": heartbeat\n\n")); } catch { clients.delete(client); }
+    approvals?.sweep();
   }, 8_000);
   // Failures by area and error class, for /healthz. Messages are never kept: they can carry paths or session text.
   const errors = new Map<string, { count: number; lastAt: number }>();
@@ -325,6 +343,40 @@ export function createDashServer(options: ServerOptions = {}) {
       if (source !== "autopilot" && elapsed !== undefined) autopilotDialogs.observeOutcome("owner_answered",elapsed);
     },
     onWaiterChange: key => { const dto = db.getSession(key); if (dto) emitSession(dto); } });
+  if (process.env.DASH_APPROVALS === "1" && replies) approvals = createApprovals({ now, onChange: approval => {
+    try { telegram?.approvalChanged(approval); } catch (error) { reportError("approval telegram", error); }
+    if (approvalEmitSuppressed) return;
+    const session = db.getSession(approval.key);
+    if (session) emitSession(session, true);
+  } });
+  const approvalAudit = createAudit(db);
+  type ApprovalAction = "allow" | "deny" | "release";
+  type ApprovalRefusal = "disabled" | "not_found" | "not_pending" | "hash_mismatch" | "audit_failed";
+  // Every remote approval decision is audited before it takes effect; if the audit cannot be written, nothing happens
+  // and the terminal prompt stays. The audit keeps the tool name and the first 16 hex digits of the input's SHA-256,
+  // never the input (the audit's redaction would mask the full 64-digit hash as a likely secret).
+  const applyApproval = (args: { id: string; key?: string; action: ApprovalAction; inputHash?: string;
+      source: "web" | "telegram"; actor: string; listener: "loopback" | "tailnet" | "telegram" }):
+      { ok: true; approval: Approval } | { ok: false; reason: ApprovalRefusal } => {
+    if (!approvals) return { ok:false, reason:"disabled" };
+    const approval = approvals.get(args.id);
+    if (!approval || (args.key !== undefined && approval.key !== args.key)) return { ok:false, reason:"not_found" };
+    // One instant for the pending check, the audit row and the state change, so a request cannot expire between the
+    // audit write and the decision and leave an audited answer that never took effect.
+    const at = now();
+    // A request past its expiry that the heartbeat has not swept yet ends now, so its cards and console row update.
+    if (approval.state === "pending" && approval.expiresAt <= at) approvals.sweep();
+    if (approval.state !== "pending" || approval.expiresAt <= at) return { ok:false, reason:"not_pending" };
+    if (args.inputHash !== undefined && args.inputHash !== approval.inputHash) return { ok:false, reason:"hash_mismatch" };
+    try {
+      approvalAudit.record({ ts:at, sessionKey:approval.key, source:args.source, actor:args.actor, listener:args.listener,
+        text:`approval:${args.action}:${approval.toolName}:sha256:${approval.inputHash.slice(0,16)}`, outcome:`approval_${args.action}` });
+    } catch (error) { reportError("approval audit", error); return { ok:false, reason:"audit_failed" }; }
+    const result = args.action === "release"
+      ? approvals.release({ id:args.id, key:approval.key, source:args.source, actor:args.actor, at })
+      : approvals.decide({ id:args.id, key:approval.key, decision:args.action, inputHash:approval.inputHash, source:args.source, actor:args.actor, at });
+    return result.ok ? result : { ok:false, reason:result.reason === "not_found" ? "not_found" : result.reason };
+  };
   const telegramAutopilot: TelegramOptions["autopilot"] = autopilotRuntimeEnabled ? {
     featureEnabled:true,
     state:() => ({enabled:autopilotStore.masterEnabled(),away:autopilotStore.away(),delayMin:autopilotStore.defaultDelayMin()}),
@@ -423,7 +475,14 @@ export function createDashServer(options: ServerOptions = {}) {
     },
   } : undefined;
   if (process.env.DASH_TELEGRAM === "1") telegram = createTelegram({ ...options.telegram, topicsEnabled, db, now: options.telegram?.now ?? now,
-    reportError, replies, autopilot:telegramAutopilot });
+    reportError, replies, autopilot:telegramAutopilot,
+    ...(approvals ? { approvals: {
+      get: id => approvals?.get(id),
+      act: (id, action, actor) => {
+        const result = applyApproval({ id, action, source:"telegram", actor, listener:"telegram" });
+        return result.ok ? "done" : result.reason === "audit_failed" ? "audit_failed" : "not_pending";
+      },
+    } } : {}) });
   if (judgeEnabled || autopilotRuntimeEnabled) {
     const rawConcurrency = process.env.DASH_AUTOPILOT_CONCURRENCY;
     const parsedConcurrency = rawConcurrency !== undefined && /^\d+$/.test(rawConcurrency) ? Number(rawConcurrency) : 2;
@@ -595,6 +654,69 @@ export function createDashServer(options: ServerOptions = {}) {
         ...(active && match.deny ? { permissionDecision:"deny",reason:`dash autopilot fence (${match.rule}): ask the owner` } : {}),
       };
       return new Response(JSON.stringify(payload),{ status:200,headers:headers({ "Content-Type":"application/json","Cache-Control":"no-store" }) });
+    }
+    if (path === "/approval/register" || path === "/approval/wait" || path === "/approval/cancel") {
+      if (!approvals) return json({ error:"not found" },404);
+      if (request.headers.get("X-Dash-Entrypoint") !== "cli") return json({ error:"forbidden" },403);
+      const label = request.headers.get("X-Dash-Host");
+      if (listener === "loopback" ? label !== null && label !== localHost() :
+        (!hostLabel(label) || label === localHost() || (peers.get(peer) !== "*" && label !== peers.get(peer))))
+        return json({ error:"forbidden" },403);
+      const rawHarness = request.headers.get("X-Dash-Harness");
+      if (rawHarness !== null && rawHarness !== "claude") return json({ error:"bad request" },400);
+      const host = listener === "loopback" ? localHost() : label!;
+      const keyFor = (session: string) => `${host}|claude|${session}`;
+      const sessionId = /^[A-Za-z0-9_-]{1,128}$/;
+      if (path === "/approval/register" && request.method === "POST") {
+        if (!jsonContentType(request.headers.get("content-type"))) return json({ error:"unsupported media type" },415);
+        const body = await boundedJson(request) as Record<string, unknown> | null;
+        const fields = ["sessionId","invocationId","toolName","toolInput","inputHash","cwd","permissionMode","timeoutMs"];
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(field => !fields.includes(field)) ||
+            typeof body.sessionId !== "string" || !sessionId.test(body.sessionId) ||
+            typeof body.invocationId !== "string" || !APPROVAL_ID.test(body.invocationId) ||
+            typeof body.toolName !== "string" || !/^[A-Za-z0-9_.:@/-]{1,256}$/.test(body.toolName) ||
+            typeof body.toolInput !== "string" || typeof body.inputHash !== "string" ||
+            !(body.cwd === undefined || body.cwd === null || (typeof body.cwd === "string" && body.cwd.length <= 4096)) ||
+            !(body.permissionMode === undefined || body.permissionMode === null ||
+              (typeof body.permissionMode === "string" && /^[A-Za-z]{1,32}$/.test(body.permissionMode))) ||
+            !Number.isSafeInteger(body.timeoutMs))
+          return json({ error:"bad request" },400);
+        const key = keyFor(body.sessionId), session = db.getSession(key);
+        if (!session || session.harness !== "claude" || session.status === "ended") return json({ error:"unknown session" },404);
+        const result = approvals.register({ key, host, sessionId:body.sessionId, id:body.invocationId, toolName:body.toolName,
+          toolInput:body.toolInput, inputHash:body.inputHash, cwd:typeof body.cwd === "string" ? body.cwd : null,
+          permissionMode:typeof body.permissionMode === "string" ? body.permissionMode : null, timeoutMs:Number(body.timeoutMs) });
+        if (result.ok) return json({ approvalId:result.approval.id, expiresAt:result.approval.expiresAt },201);
+        return json({ error:result.reason },
+          result.reason === "duplicate" ? 409 : result.reason === "session_limit" || result.reason === "total_limit" ? 429 : 400);
+      }
+      if (path === "/approval/wait" && request.method === "GET") {
+        const names = ["session","approval","wait"];
+        if (names.some(name => url.searchParams.getAll(name).length !== 1) ||
+            [...url.searchParams.keys()].some(name => !names.includes(name)))
+          return json({ error:"bad request" },400);
+        const session = url.searchParams.get("session")!, approval = url.searchParams.get("approval")!, rawWait = url.searchParams.get("wait")!;
+        const waitSec = Number(rawWait);
+        if (!sessionId.test(session) || !APPROVAL_ID.test(approval) || !/^\d+$/.test(rawWait) ||
+            !Number.isInteger(waitSec) || waitSec < 1 || waitSec > 55)
+          return json({ error:"bad request" },400);
+        disableTimeout();
+        const result = await approvals.wait(keyFor(session),approval,waitSec*1000,request.signal);
+        return result.status === 200
+          ? new Response(JSON.stringify({ decision:result.decision,inputHash:result.inputHash }),
+            { status:200,headers:headers({ "Content-Type":"application/json","Cache-Control":"no-store" }) })
+          : new Response(null,{ status:result.status,headers:headers({ "Cache-Control":"no-store" }) });
+      }
+      if (path === "/approval/cancel" && request.method === "DELETE") {
+        const names = ["session","approval"];
+        if (names.some(name => url.searchParams.getAll(name).length !== 1) ||
+            [...url.searchParams.keys()].some(name => !names.includes(name)))
+          return json({ error:"bad request" },400);
+        const session = url.searchParams.get("session")!, approval = url.searchParams.get("approval")!;
+        if (!sessionId.test(session) || !APPROVAL_ID.test(approval)) return json({ error:"bad request" },400);
+        return approvals.cancel(keyFor(session),approval) ? json({ ok:true }) : json({ error:"stale approval" },409);
+      }
+      return json({ error:"not found" },404);
     }
     if (path === "/hook/ask" || path === "/question/register" || path === "/question/wait" || path === "/question/cancel") {
       if (!replies) return json({ error:"not found" },404);
@@ -927,6 +1049,7 @@ export function createDashServer(options: ServerOptions = {}) {
       uptimeSec:Math.floor((now()-started)/1000),tailnetPort:tailnetServer?.port ?? null,
       remoteHosts:Object.fromEntries([...lastRemoteLiveness].map(([h,ts]) => [h,Math.floor((now()-ts)/1000)])),
       telegram:telegram?.health() ?? { state:"disabled",mode:"input",paired:false,queued:0,sent:0,dropped:0 },
+      approvals:approvals?.health() ?? { enabled:false },
       autopilot:{flagEnabled:autopilotRuntimeEnabled,masterEnabled:autopilotStore.masterEnabled(),
         dialogsFlagEnabled:autopilotDialogs.gate.enabled,
         dialogGateReason:autopilotDialogs.gate.enabled ? undefined : autopilotDialogs.gate.reason,
@@ -1308,6 +1431,28 @@ export function createDashServer(options: ServerOptions = {}) {
         result.reason.startsWith("invalid_") || result.reason === "empty_text" || result.reason === "too_long" ? 400 : 409;
       return json(result, status);
     }
+    const approvalRoute = request.method === "POST" && path.match(/^\/api\/sessions\/([^/]+)\/approval(\/release)?$/);
+    if (approvalRoute) {
+      if (!approvals) return json({ error:"not found" },404);
+      let key: string;
+      try { key = decodeURIComponent(approvalRoute[1]); } catch { return json({ error:"invalid key" },400); }
+      const release = approvalRoute[2] !== undefined;
+      const body = await boundedJson(request) as Record<string, unknown> | null;
+      const fields = release ? ["approvalId"] : ["approvalId","decision","inputHash"];
+      if (!body || typeof body !== "object" || Array.isArray(body) ||
+          Object.keys(body).length !== fields.length || Object.keys(body).some(field => !fields.includes(field)) ||
+          typeof body.approvalId !== "string" || !APPROVAL_ID.test(body.approvalId) ||
+          (!release && (body.decision !== "allow" && body.decision !== "deny" ||
+            typeof body.inputHash !== "string" || !/^[0-9a-f]{64}$/.test(body.inputHash))))
+        return json({ error:"bad request" },400);
+      const actor = listener === "loopback" ? "web:loopback" :
+        `web:${peers.get(peer) === "*" ? `tailnet-peer-${peer.replace(/[^A-Za-z0-9_-]/g,"-")}` : peers.get(peer)}`;
+      const result = applyApproval({ id:body.approvalId, key, action:release ? "release" : body.decision as "allow" | "deny",
+        ...(release ? {} : { inputHash:body.inputHash as string }), source:"web", actor, listener });
+      if (result.ok) return json({ ok:true });
+      return json({ error:result.reason },
+        result.reason === "not_found" || result.reason === "disabled" ? 404 : result.reason === "audit_failed" ? 503 : 409);
+    }
     const releaseQuestionRoute = request.method === "POST" && path.match(/^\/api\/sessions\/([^/]+)\/question\/release$/);
     if (releaseQuestionRoute) {
       if (!replies) return json({ error:"not found" },404);
@@ -1544,7 +1689,7 @@ export function createDashServer(options: ServerOptions = {}) {
     get rejectedCount() { return rejected; },
     get ingestFailedCount() { return ingestFailed; },
     close() {
-      autopilotController?.close(); extraction?.close(); telegram?.close(); replies?.close(); autopilotJudge?.close();
+      autopilotController?.close(); extraction?.close(); telegram?.close(); approvals?.close(); replies?.close(); autopilotJudge?.close();
       clearInterval(heartbeat);
       if (livenessTimer) clearInterval(livenessTimer);
       if (autopilotPruneTimer) clearInterval(autopilotPruneTimer);
