@@ -9,7 +9,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from autopilot_fence_cache import MAX_TTL_MS, read_fence_cache, write_fence_cache
+try:
+    from autopilot_fence_cache import MAX_TTL_MS, read_fence_cache, write_fence_cache
+    CACHE_LOADED = True
+except BaseException:
+    # A hook that dies here exits 1, which Claude Code treats as a non-blocking error and runs the tool. run() denies.
+    CACHE_LOADED = False
 
 HOST_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -121,6 +126,9 @@ def post_fence(base, host, session, tool, tool_input):
 
 def run():
     try:
+        if not CACHE_LOADED:
+            emit_deny("dash autopilot fence cache unavailable; ask the owner")
+            return
         if len(sys.argv) != 5 or sys.argv[1] != "--hub-url" or sys.argv[3] != "--host":
             emit_deny("dash autopilot fence: invalid hook configuration; ask the owner")
             return

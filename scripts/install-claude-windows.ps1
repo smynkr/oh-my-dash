@@ -384,7 +384,8 @@ function New-DashHookGroups([string]$HookPath, [string]$WaiterPath, [string]$Que
         }
     }
     if ($Autopilot) {
-        $fence = [ordered]@{ type = 'command'; timeout = 5; command = $powerShellExe; args = $autopilotFenceArgs }
+        # Without onFailure a hook that cannot start, crashes or times out is a non-blocking error and the tool runs.
+        $fence = [ordered]@{ type = 'command'; timeout = 5; onFailure = 'block'; command = $powerShellExe; args = $autopilotFenceArgs }
         $groups.Add([pscustomobject]@{ Event = 'PreToolUse'; Group = [ordered]@{ matcher = '.*'; hooks = @($fence) } })
     }
     if ($AutopilotDialogs) {

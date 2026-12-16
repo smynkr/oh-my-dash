@@ -260,6 +260,48 @@ test("a snapshot whose final rename fails is reported with no temporary file lef
   expect(statSync(blocked).isDirectory()).toBe(true);
 });
 
+test("a copy that fails its check is never kept: the error is reported, older snapshots stay, and the retry waits ten minutes", () => {
+  start().maybeRun();
+  const healthy = "dash-20260101T030000Z.sqlite";
+  expect(names()).toEqual([healthy]);
+  // Two copies as a failing disk could leave them. In the first, one byte of a row differs, so the table and its
+  // index disagree; SQLite opens it and reads it without complaint. The second is cut off in the middle.
+  source.exec("CREATE INDEX messages_text ON messages(text)");
+  const clean = join(dir, "clean.sqlite");
+  source.query("VACUUM INTO ?").run(clean);
+  const bytes = readFileSync(clean), pageSize = bytes.readUInt16BE(16);
+  const inTable = [...bytes.keys()].find(at => bytes.subarray(at, at + 6).toString("latin1") === "second" && bytes[at - at % pageSize] === 0x0d)!;
+  const flipped = Buffer.from(bytes);
+  flipped[inTable] = 0x53;
+  const reader = new Database(clean, { readonly: true });
+  expect(reader.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+  reader.close();
+  // Stands in for the hub's connection: where VACUUM INTO would write the copy, it writes the damaged one.
+  const writes = (copy: Uint8Array) => ({ query: () => ({ run: (temp: string) => writeFileSync(temp, copy) }), exec: () => {} }) as unknown as Database;
+  for (const [copy, message] of [[flipped, /^snapshot integrity_check failed$/], [bytes.subarray(0, pageSize + 100), /malformed|not a database/]] as const) {
+    reports = [];
+    clock = Date.UTC(2026, 0, 2, 3);
+    const snap = start({}, writes(copy));
+    snap.maybeRun();
+    expect(areas()).toEqual(["snapshot"]);
+    expect((reports[0][1] as Error).message).toMatch(message);
+    expect(names()).toEqual([healthy]);
+    expect(snap.status()).toEqual({ enabled: true, last: "2026-01-01T03:00:00.000Z", count: 1 });
+    clock += 9 * MINUTE;
+    snap.maybeRun();
+    expect(areas()).toEqual(["snapshot"]);
+    clock += MINUTE;
+    snap.maybeRun();
+    expect(areas()).toEqual(["snapshot", "snapshot"]);
+    expect(names()).toEqual([healthy]);
+  }
+  // The same schedule with the real connection writes the snapshot, so the stand-in was the only thing in the way.
+  reports = [];
+  start().maybeRun();
+  expect(reports).toEqual([]);
+  expect(names()).toEqual([healthy, "dash-20260102T031000Z.sqlite"]);
+});
+
 test("a read-only snapshots directory is reported, not thrown, and nothing is written", () => {
   mkdirSync(snapDir());
   chmodSync(snapDir(), 0o500);

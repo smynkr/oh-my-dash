@@ -553,6 +553,9 @@ exit $LASTEXITCODE
     })[0]
     Assert-Equal '.*' $autopilotFenceGroup.matcher `
         'Windows fence covers every tool so unknown tool names fail closed'
+    Assert-True (@($autopilotFenceGroup.hooks).Count -eq 1) 'the Windows fence group holds exactly one hook'
+    Assert-Equal 'block' $autopilotFenceGroup.hooks[0].onFailure `
+        'a Windows fence hook that cannot start, crashes or times out blocks the tool call'
     $preToolCommands = @($optInSettings.hooks.PreToolUse | ForEach-Object { $_.hooks } | ForEach-Object { $_ })
     Assert-True ($preToolCommands.Count -ge 3) 'explicit dialog opt-in adds both fenced tool hooks and the question helper'
     $dialogPath = Join-Path $fixture.InstallPath 'claude-autopilot-dialog.ps1'

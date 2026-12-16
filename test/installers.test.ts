@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, lstat, realpath, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { mergeSettings, parseArgs as claudeArgs, updateSettings } from "../scripts/install-claude-hooks.ts";
+import { mergeSettings, parseArgs as parseClaudeArgs, updateSettings as updateClaudeSettings } from "../scripts/install-claude-hooks.ts";
 import { install as installOmp, parseArgs as ompArgs } from "../scripts/install-omp-extension.ts";
 
 let scratch: string;
@@ -22,6 +22,19 @@ beforeEach(async () => {
   await writeFile(settings, `${JSON.stringify(original, null, 2)}\n`);
 });
 afterEach(async () => { await rm(scratch, { recursive: true, force: true }); });
+
+// The installer's default paths are under the real home directory, and Bun's homedir() ignores a HOME changed at run
+// time. So every call made here names all of its paths inside the scratch directory; flags given later replace these.
+const claudeArgs = (argv: string[]) => parseClaudeArgs(["--settings", settings,
+  "--reply-script", join(scratch, "default scripts", "reply-wait.sh"),
+  "--question-helper", join(scratch, "default scripts", "claude-question.py"),
+  "--autopilot-dialog-helper", join(scratch, "default scripts", "claude-autopilot-dialog.py"),
+  "--autopilot-fence-helper", join(scratch, "default scripts", "claude-autopilot-fence.py"), ...argv]);
+const updateSettings = (options: Parameters<typeof updateClaudeSettings>[0]) => {
+  for (const path of [options.settings, options.replyScript, options.questionHelper, options.autopilotDialogHelper, options.autopilotFenceHelper])
+    expect(path.startsWith(`${scratch}/`)).toBe(true);
+  return updateClaudeSettings(options);
+};
 
 const args = () => claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude",
   "--host", "synthetic-host", "--question-helper", join(scratch, "question helper.py")]);
@@ -55,21 +68,70 @@ describe("Claude hook installer", () => {
     const scripts = join(scratch,"dash scripts");
     const helper = join(scripts,"claude-autopilot-fence.py");
     const replyScript = join(scripts,"reply-wait.sh");
+    const unused = join(scratch,"unused dialog scripts");
     const optIn = claudeArgs(["--settings",settings,"--url","http://127.0.0.1:4777/ingest/claude",
-      "--host","synthetic-host","--autopilot","--autopilot-fence-helper",helper,"--reply-script",replyScript]);
+      "--host","synthetic-host","--autopilot","--autopilot-fence-helper",helper,"--reply-script",replyScript,
+      "--autopilot-dialog-helper",join(unused,"claude-autopilot-dialog.py")]);
     await updateSettings(optIn);
-    const hooks = (await settingsDoc()).hooks as Record<string, Array<{ matcher?:string; hooks:Array<{command:string;timeout?:number}> }>>;
+    expect((await readdir(scratch)).includes("unused dialog scripts")).toBe(false);
+    const hooks = (await settingsDoc()).hooks as Record<string, Array<{ matcher?:string; hooks:Array<{command:string;timeout?:number;onFailure?:string}> }>>;
     const group = hooks.PreToolUse.find(item => item.hooks.some(hook => hook.command.includes("# dash-hook-autopilot-fence")));
     expect(group?.matcher).toBe(".*");
+    // A fence hook that cannot start, crashes or times out must block the call; only the fence is a gate.
+    expect(group?.hooks.map(hook => [hook.timeout, hook.onFailure, hook.command.includes(`'${helper}'`)])).toEqual([[5, "block", true]]);
+    const otherHooks = Object.values(hooks).flat().flatMap(item => item.hooks).filter(hook => !hook.command.includes("# dash-hook-autopilot-fence"));
+    expect(otherHooks.length).toBeGreaterThan(0);
+    expect(otherHooks.filter(hook => "onFailure" in hook)).toEqual([]);
     expect(hooks.Stop.at(-1)?.hooks[0]?.command).toContain(`'${optIn.python3}'`);
     expect(await readFile(helper,"utf8")).toBe(await readFile(join(process.cwd(),"scripts/claude-autopilot-fence.py"),"utf8"));
     expect(await readFile(join(scripts,"autopilot_fence_cache.py"),"utf8"))
       .toBe(await readFile(join(process.cwd(),"scripts/autopilot_fence_cache.py"),"utf8"));
     expect((await lstat(helper)).mode & 0o777).toBe(0o700);
+    await mkdir(unused);
+    await writeFile(join(unused,"autopilot_fence_cache.py"),await readFile(join(process.cwd(),"scripts/autopilot_fence_cache.py")));
     await updateSettings({ ...optIn, uninstall:true });
     expect(await Bun.file(helper).exists()).toBe(false);
     expect(await Bun.file(join(scripts,"autopilot_fence_cache.py")).exists()).toBe(false);
+    expect(await Bun.file(join(unused,"autopilot_fence_cache.py")).exists()).toBe(true);
     expect(await settingsDoc()).toEqual(original);
+  });
+  test("an install without the reply waiter puts no cache beside the reply script", async () => {
+    const helper = join(scratch,"fence scripts","claude-autopilot-fence.py");
+    const optIn = claudeArgs(["--url","http://127.0.0.1:4777/ingest/claude","--host","synthetic-host","--autopilot","--no-reply",
+      "--autopilot-fence-helper",helper,"--reply-script",join(scratch,"reply scripts","reply-wait.sh")]);
+    await updateSettings(optIn);
+    expect(await Bun.file(join(scratch,"fence scripts","autopilot_fence_cache.py")).exists()).toBe(true);
+    expect((await readdir(scratch)).includes("reply scripts")).toBe(false);
+    await updateSettings({ ...optIn, uninstall:true });
+    expect(await Bun.file(join(scratch,"fence scripts","autopilot_fence_cache.py")).exists()).toBe(false);
+    expect(await settingsDoc()).toEqual(original);
+  });
+  test("a rerun gives a fence entry from an earlier install the failure setting", async () => {
+    const scripts = join(scratch,"dash scripts");
+    const optIn = claudeArgs(["--settings",settings,"--url","http://127.0.0.1:4777/ingest/claude","--host","synthetic-host",
+      "--autopilot","--autopilot-fence-helper",join(scripts,"claude-autopilot-fence.py"),"--reply-script",join(scripts,"reply-wait.sh")]);
+    await updateSettings(optIn);
+    type Doc = { hooks:{ PreToolUse:Array<{ hooks:Array<{ command:string; onFailure?:string }> }> } };
+    const fenceHooks = (doc:Doc) => doc.hooks.PreToolUse.flatMap(item => item.hooks).filter(hook => hook.command.includes("# dash-hook-autopilot-fence"));
+    const earlier = await settingsDoc() as unknown as Doc;
+    for (const hook of fenceHooks(earlier)) delete hook.onFailure;
+    await writeFile(settings,JSON.stringify(earlier,null,2));
+    expect((await updateSettings(optIn)).changed).toBe(true);
+    expect(fenceHooks(await settingsDoc() as unknown as Doc).map(hook => hook.onFailure)).toEqual(["block"]);
+    await updateSettings({ ...optIn, uninstall:true });
+    expect(await settingsDoc()).toEqual(original);
+  });
+
+  test("dropping the dialog opt-in keeps the cache that the fence still imports", async () => {
+    const scripts = join(scratch,"shared scripts");
+    const paths = ["--url","http://127.0.0.1:4777/ingest/claude","--host","synthetic-host",
+      "--autopilot-dialog-helper",join(scripts,"claude-autopilot-dialog.py"),
+      "--autopilot-fence-helper",join(scripts,"claude-autopilot-fence.py"),"--reply-script",join(scripts,"reply-wait.sh")];
+    await updateSettings(claudeArgs([...paths,"--autopilot-dialogs"]));
+    await updateSettings(claudeArgs([...paths,"--autopilot"]));
+    expect(await Bun.file(join(scripts,"claude-autopilot-dialog.py")).exists()).toBe(false);
+    expect(await Bun.file(join(scripts,"claude-autopilot-fence.py")).exists()).toBe(true);
+    expect(await Bun.file(join(scripts,"autopilot_fence_cache.py")).exists()).toBe(true);
   });
   test("autopilot dialog opt-in also installs the deny fence and shared cache", async () => {
     const scripts = join(scratch,"dialog scripts");
@@ -82,6 +144,10 @@ describe("Claude hook installer", () => {
     await updateSettings(optIn);
     const hooks = (await settingsDoc()).hooks as Record<string, Array<{ matcher?:string; hooks:Array<{command:string;timeout?:number}> }>>;
     expect(hooks.PreToolUse.some(item => item.hooks.some(hook => hook.command.includes("# dash-hook-autopilot-fence")))).toBe(true);
+    // A dialog helper that fails leaves the question to the terminal; it must not block the tool.
+    const dialogHooks = hooks.PreToolUse.flatMap(item => item.hooks).filter(hook => hook.command.includes("# dash-hook-autopilot-dialog"));
+    expect(dialogHooks).toHaveLength(1);
+    expect("onFailure" in dialogHooks[0]!).toBe(false);
     expect(hooks.PreToolUse.some(item => item.matcher === "AskUserQuestion" &&
       item.hooks.some(hook => hook.command.includes("# dash-hook-autopilot-dialog")))).toBe(true);
     for (const directory of [join(scratch,"dialog scripts"),dirname(replyScript),dirname(fenceHelper)]) {
