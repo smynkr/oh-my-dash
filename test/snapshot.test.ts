@@ -87,13 +87,43 @@ test("retention keeps the newest snapshots and never touches other files in the 
   expect(snap.status().count).toBe(2);
 });
 
-test("leftover temporary files older than an hour are removed, while newer ones and other dotfiles stay", () => {
+test("leftover temporary files stamped more than an hour away are removed, while nearer ones and other dotfiles stay", () => {
   mkdirSync(snapDir());
   writeFileSync(join(snapDir(), ".dash-20251231T230000Z.sqlite.tmp"), "stale");
   writeFileSync(join(snapDir(), ".dash-20260101T023000Z.sqlite.tmp"), "fresh");
+  // Left while the clock was wrong: one far in the future goes, one within the hour stays.
+  writeFileSync(join(snapDir(), ".dash-20270101T000000Z.sqlite.tmp"), "future");
+  writeFileSync(join(snapDir(), ".dash-20260101T033000Z.sqlite.tmp"), "near future");
+  writeFileSync(join(snapDir(), ".dash-20261301T000000Z.sqlite.tmp"), "impossible date");
   writeFileSync(join(snapDir(), ".other.tmp"), "not ours");
   start().maybeRun();
-  expect(names()).toEqual([".dash-20260101T023000Z.sqlite.tmp", ".other.tmp", "dash-20260101T030000Z.sqlite"]);
+  expect(names()).toEqual([".dash-20260101T023000Z.sqlite.tmp", ".dash-20260101T033000Z.sqlite.tmp", ".dash-20261301T000000Z.sqlite.tmp",
+    ".other.tmp", "dash-20260101T030000Z.sqlite"]);
+});
+
+test("stale temporary files that cannot be deleted are reported once, and the other stale ones are still removed", () => {
+  // Directories with a temporary file's name: deleting one as a file fails. They hold the oldest and the newest stamp,
+  // so one of them is reached before the file whichever end the directory listing starts from.
+  mkdirSync(join(snapDir(), ".dash-20251231T210000Z.sqlite.tmp", "inside"), { recursive: true });
+  writeFileSync(join(snapDir(), ".dash-20251231T220000Z.sqlite.tmp"), "stale");
+  mkdirSync(join(snapDir(), ".dash-20251231T230000Z.sqlite.tmp", "inside"), { recursive: true });
+  start().maybeRun();
+  expect(names()).toEqual([".dash-20251231T210000Z.sqlite.tmp", ".dash-20251231T230000Z.sqlite.tmp", "dash-20260101T030000Z.sqlite"]);
+  expect(areas()).toEqual(["snapshot"]);
+});
+
+test("a reporter that throws does not escape a sweep, and the failed snapshot still waits for the retry delay", () => {
+  writeFileSync(snapDir(), "not a directory");
+  let calls = 0;
+  const snap = start({ report: () => { calls++; throw new Error("reporter down"); } });
+  expect(() => snap.maybeRun()).not.toThrow();
+  expect(calls).toBe(1);
+  clock += MINUTE;
+  expect(() => snap.maybeRun()).not.toThrow();
+  expect(calls).toBe(1);
+  clock += 9 * MINUTE;
+  expect(() => snap.maybeRun()).not.toThrow();
+  expect(calls).toBe(2);
 });
 
 test("hours 0 or an in-memory database disables the feature and creates nothing", () => {
