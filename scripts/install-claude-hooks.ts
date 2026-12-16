@@ -96,7 +96,8 @@ function dashGroups(options: Pick<Args, "url" | "host" | "replyBase" | "replyScr
       const fenceCommand = `${shellQuote(options.python3)} ${shellQuote(options.autopilotFenceHelper)} --hub-url ${shellQuote(options.replyBase)} --host ${shellQuote(host)} # dash-hook-autopilot-fence`;
       groups.push([event, {
         matcher: ".*",
-        hooks: [{ type: "command", timeout: 5, command: fenceCommand }],
+        // Without onFailure a hook that cannot start, crashes or times out is a non-blocking error and the tool runs.
+        hooks: [{ type: "command", timeout: 5, onFailure: "block", command: fenceCommand }],
       }]);
     }
     if (event === "PreToolUse" && options.autopilotDialogs) {
@@ -290,20 +291,29 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   const removeDialogHelper = hasAutopilotDialogHook(parsed) && (args.uninstall || !args.autopilotDialogs);
   const removeFenceHelper = hasAutopilotFenceHook(parsed) && (args.uninstall || !args.autopilotFence);
   const removeCache = (removeDialogHelper || removeFenceHelper) && (args.uninstall || (!args.autopilotDialogs && !args.autopilotFence));
-  const cacheDirectories = new Set([dirname(args.replyScript),dirname(args.autopilotDialogHelper),dirname(args.autopilotFenceHelper)]);
+  // The cache sits beside each script that loads it: the reply waiter runs the copy next to itself and each helper
+  // imports the one in its own directory. A directory whose script this run neither installs nor removes is left alone.
+  const cacheWanted = new Set<string>();
+  if (!args.uninstall && args.autopilotFence) cacheWanted.add(dirname(args.autopilotFenceHelper));
+  if (!args.uninstall && args.autopilotFence && !args.noReply) cacheWanted.add(dirname(args.replyScript));
+  if (!args.uninstall && args.autopilotDialogs) cacheWanted.add(dirname(args.autopilotDialogHelper));
+  // Removal cannot tell whether the earlier install had a reply waiter, so it always looks beside the reply script.
+  const cacheStale = new Set<string>();
+  if (removeCache && removeFenceHelper) cacheStale.add(dirname(args.autopilotFenceHelper)).add(dirname(args.replyScript));
+  if (removeCache && removeDialogHelper) cacheStale.add(dirname(args.autopilotDialogHelper));
   if (args.dryRun) return { output, changed };
   if (!args.uninstall && args.remoteQuestions) await installQuestionHelper(args.questionHelper);
   if (!args.uninstall && args.autopilotDialogs)
     await installManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker,"Claude dialog helper");
   if (!args.uninstall && args.autopilotFence)
     await installManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker,"Claude deny-fence helper");
-  if (!args.uninstall && (args.autopilotDialogs || args.autopilotFence)) for (const directory of cacheDirectories)
+  for (const directory of cacheWanted)
     await installManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker,"autopilot fence cache");
   if (!changed) {
     if (removeHelper) await removeQuestionHelper(args.questionHelper);
     if (removeDialogHelper) await removeManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker);
     if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
-    if (removeCache) for (const directory of cacheDirectories)
+    for (const directory of cacheStale)
       await removeManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker);
     return { output, changed };
   }
@@ -322,7 +332,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   if (removeHelper) await removeQuestionHelper(args.questionHelper);
   if (removeDialogHelper) await removeManagedHelper(args.autopilotDialogHelper,autopilotDialogHelperSource,autopilotDialogHelperMarker);
   if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
-  if (removeCache) for (const directory of cacheDirectories)
+  for (const directory of cacheStale)
     await removeManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker);
   return { output, changed, backup };
 }

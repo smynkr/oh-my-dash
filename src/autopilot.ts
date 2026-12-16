@@ -61,7 +61,7 @@ type DecisionContext = {
   goalPolicyRevision: number;
   session: SessionDTO;
 };
-export type AutopilotActionResult = { ok: true; decision: AutopilotDecision } | { ok: false; reason?: string; decision?: AutopilotDecision };
+export type AutopilotActionResult = { ok: true; decision: AutopilotDecision } | { ok: false; reason: string; decision?: AutopilotDecision };
 export type AutopilotMetrics = {
   turnsByTemplate: Record<AutopilotTemplate, number>;
   escalationsByReason: Record<string, number>;
@@ -753,7 +753,7 @@ export function createAutopilot({ db, store, replies, judge, now = Date.now, tim
       }
     }
     const sent = sendTemplate(context, verdict, result.template, result.template, existing, explicitSend);
-    return { ok: sent.status === "sent", reason: sent.gateRule ?? undefined, decision: sent };
+    return sent.status === "sent" ? { ok: true, decision: sent } : { ok: false, reason: sent.gateRule ?? sent.status, decision: sent };
   }
 
   function policyPrecheckForJob(context: DecisionContext): { proceed: true } | { proceed: false; result: SchedulerActionResult | { cooldown: number } } {

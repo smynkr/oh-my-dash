@@ -2,8 +2,12 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -101,6 +105,74 @@ class FenceNetworkFailureTests(unittest.TestCase):
                 self.assertTrue(output.getvalue())
                 result = json.loads(output.getvalue())
                 self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
+class FenceMissingCacheModuleTests(unittest.TestCase):
+    """A hook process that crashes exits 1, which Claude Code treats as a non-blocking error: the tool call runs."""
+
+    PAYLOAD = json.dumps({
+        "hook_event_name": "PreToolUse",
+        "session_id": "synthetic-session",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo safe"},
+    }).encode("utf-8")
+
+    def run_copy(self, directory):
+        # The stand-in hub holds its port for the whole run and drops every connection, so no response ever arrives
+        # and no other process can answer on that port.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(0.05)
+            done = threading.Event()
+
+            def drop_connections():
+                while not done.is_set():
+                    try:
+                        listener.accept()[0].close()
+                    except OSError:
+                        pass
+
+            dropper = threading.Thread(target=drop_connections, daemon=True)
+            dropper.start()
+            try:
+                return subprocess.run(
+                    [sys.executable, str(Path(directory) / SCRIPT.name),
+                     "--hub-url", f"http://127.0.0.1:{listener.getsockname()[1]}", "--host", "synthetic-host"],
+                    input=self.PAYLOAD, capture_output=True, timeout=30,
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": directory,
+                         "XDG_STATE_HOME": str(Path(directory) / "state")},
+                )
+            finally:
+                done.set()
+                dropper.join()
+
+    def assert_denied(self, completed, reason):
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8", "replace"))
+        result = json.loads(completed.stdout.decode("utf-8"))
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecisionReason"], reason)
+
+    def test_missing_or_broken_cache_module_denies_instead_of_crashing(self):
+        modules = (
+            ("missing", None),
+            ("raises", "raise RuntimeError('synthetic import failure')\n"),
+            ("unparseable", "def (:\n"),
+            ("incomplete", "MAX_TTL_MS = 1\n"),
+        )
+        for name, content in modules:
+            with self.subTest(module=name), tempfile.TemporaryDirectory() as directory:
+                shutil.copy(SCRIPT, directory)
+                if content is not None:
+                    (Path(directory) / "autopilot_fence_cache.py").write_text(content, encoding="utf-8")
+                self.assert_denied(self.run_copy(directory), "dash autopilot fence cache unavailable; ask the owner")
+
+    def test_with_the_cache_module_present_an_unreachable_hub_gives_its_own_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(SCRIPT, directory)
+            shutil.copy(SCRIPT.parent / "autopilot_fence_cache.py", directory)
+            self.assert_denied(self.run_copy(directory),
+                               "dash hub unreachable; autopilot state unconfirmed, ask the owner")
 
 
 class FenceCacheSeedTests(unittest.TestCase):
