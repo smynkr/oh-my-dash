@@ -17,6 +17,7 @@ import { AUTOPILOT_DELAY_CHOICES, AutopilotStore, AutopilotStoreError, goalIdFro
 import { fenceMatch, type FenceMatch } from "./autopilot-fence.ts";
 import { redact } from "./redact.ts";
 import { createAutopilotDialogs, autopilotDialogHookResponse, type AskHookRegistration } from "./autopilot-dialogs.ts";
+import { createSnapshotter, snapshotSettings } from "./snapshot.ts";
 
 export const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 // DASH_ROOT lets a `bun build --compile` binary (where import.meta.dir is virtual) find public/ and node_modules/.
@@ -148,7 +149,8 @@ export function createDashServer(options: ServerOptions = {}) {
   if (configuredHost && hostLabel(configuredHost)) loopbackHostLabels.add(configuredHost);
   const judgeEnabled = decisionsEnabled && process.env.DASH_JUDGE === "1";
   const dataDir = options.dataPath && options.dataPath !== ":memory:" ? dirname(resolve(options.dataPath)) : resolve(process.env.DASH_DATA ?? join(root,"data"));
-  const db = new DashDB(options.dataPath ?? join(dataDir, "dash.sqlite"), { topicsEnabled, decisionsEnabled, judgeEnabled });
+  const dbPath = options.dataPath ?? join(dataDir, "dash.sqlite");
+  const db = new DashDB(dbPath, { topicsEnabled, decisionsEnabled, judgeEnabled });
   const now = options.now ?? Date.now;
   const started = now();
   const autopilotStore = new AutopilotStore(db);
@@ -296,6 +298,8 @@ export function createDashServer(options: ServerOptions = {}) {
   };
   const errorCounts = () => Object.fromEntries([...errors].map(([key, seen]) =>
     [key, { count: seen.count, lastAgoSec: Math.max(0, Math.floor((now() - seen.lastAt) / 1000)) }]));
+  // Scheduled database snapshots and light maintenance. runLiveness drives them; maybeRun never throws.
+  const snapshots = createSnapshotter({ sqlite: db.sqlite, dbPath, now, ...snapshotSettings(process.env), report: reportError });
   // Storage conditions that clear without the event changing: another writer, a full disk, an I/O fault.
   const transientStorage = (error: Error) =>
     /^SQLITE_(?:BUSY|LOCKED|FULL|IOERR|NOMEM|CANTOPEN|READONLY)/.test(String((error as NodeJS.ErrnoException).code));
@@ -507,6 +511,7 @@ export function createDashServer(options: ServerOptions = {}) {
         }
       }
     } catch (error) { reportError("agy liveness", error); }
+    snapshots.maybeRun();
   }
   const backfillAttempted = new Set<string>();
   const configuredTailnetPort = process.env.DASH_TAILNET_PORT?.trim();
@@ -837,9 +842,11 @@ export function createDashServer(options: ServerOptions = {}) {
           // Optional and in a header: the body stays the single-key shape that every hub version accepts.
           const claim = request.headers.get("X-Dash-Activity");
           const changed = db.recordOmpHeartbeat(host, sessionId, acceptedAt, claim === "busy" || claim === "idle" ? claim : undefined);
-          db.recordSourceReport(host, acceptedAt, true);
           if (listener === "tailnet") lastRemoteLiveness.set(host, acceptedAt);
-          emitSources();
+          // The heartbeat is stored, and the next one reports no change. Failing to note which host sent it must
+          // not cost the session its broadcast.
+          try { db.recordSourceReport(host, acceptedAt, true); emitSources(); }
+          catch (error) { reportError("source report", error); }
           if (changed?.statusChanged) send(changed.session);
           else if (changed) emitSession(changed.session);
           return ack();
@@ -914,7 +921,7 @@ export function createDashServer(options: ServerOptions = {}) {
       return ack();
     }
     if (request.method === "GET" && path === "/healthz") try { return json({ ok:true,sessions:db.countSessions(),rejected,
-      malformed,ingestFailed,errors:errorCounts(),
+      malformed,ingestFailed,errors:errorCounts(),snapshot:snapshots.status(),
       uptimeSec:Math.floor((now()-started)/1000),tailnetPort:tailnetServer?.port ?? null,
       remoteHosts:Object.fromEntries([...lastRemoteLiveness].map(([h,ts]) => [h,Math.floor((now()-ts)/1000)])),
       telegram:telegram?.health() ?? { state:"disabled",mode:"input",paired:false,queued:0,sent:0,dropped:0 },

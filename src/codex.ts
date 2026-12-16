@@ -42,6 +42,8 @@ export interface CodexIdentityHealth {
   syncFailures: number;
   /** Milliseconds since the last fully successful sync tick, or null if none succeeded yet. */
   lastSyncOkAgoMs: number | null;
+  /** Reply pollers whose most recent poll failed: a transport error or an HTTP 5xx. */
+  controlPollFailing: number;
 }
 export interface CodexAdapterHealth {
   enabled: boolean;
@@ -57,15 +59,17 @@ export interface CodexAdapter {
 }
 
 /**
- * Status line for the source runner's log: the profiles that are not ready or whose sync is failing, and the
- * number of dropped events. Null while every profile is healthy and nothing was dropped since `lastEvictions`.
+ * Status line for the source runner's log: the profiles that are not ready, whose sync is failing or whose reply
+ * poll is failing, and the number of dropped events. Null while every profile is healthy and nothing was dropped
+ * since `lastEvictions`.
  */
 export function codexHealthLine(health: CodexAdapterHealth, lastEvictions = 0): string | null {
-  const unhealthy = health.identities.filter(identity => identity.state !== "ready" || identity.syncFailures > 0);
+  const unhealthy = health.identities.filter(identity => identity.state !== "ready" || identity.syncFailures > 0 ||
+    identity.controlPollFailing > 0);
   if (!unhealthy.length && health.forwardEvictions <= lastEvictions) return null;
   return JSON.stringify({ forwardEvictions: health.forwardEvictions, identities: unhealthy.map(identity => ({
     accountAlias: identity.accountAlias, state: identity.state, syncFailures: identity.syncFailures,
-    lastSyncOkAgoMs: identity.lastSyncOkAgoMs,
+    lastSyncOkAgoMs: identity.lastSyncOkAgoMs, controlPollFailing: identity.controlPollFailing,
   })) });
 }
 
@@ -485,6 +489,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     adapterOwnershipGeneration: 0,
     adapterOwnedGenerationByThread: new Map<string, number>(),
     pollers: new Map<string, AbortController>(),
+    failingControlPolls: new Set<AbortController>(),
     syncing: false,
     syncAgain: false,
     syncFailures: 0,
@@ -782,12 +787,18 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     }
   };
 
+  // A poller that exits for any reason no longer counts as failing.
   const runPoller = async (profile: typeof profiles[number], sessionId: string, threadId: string,
+    controller: AbortController) => {
+    try { await pollControl(profile, sessionId, threadId, controller); }
+    finally { profile.failingControlPolls.delete(controller); }
+  };
+  const pollControl = async (profile: typeof profiles[number], sessionId: string, threadId: string,
     controller: AbortController) => {
     if (!hub) return;
     const waiter = randomBytes(16).toString("base64url");
     const startedAt = now();
-    // Per-poller backoff for an unreachable hub; any HTTP response resets it.
+    // Per-poller backoff for an unreachable hub or a 5xx; a response below 500 resets it.
     let transportDelay = retryDelayMs;
     while (!closed && !controller.signal.aborted && profile.app && profile.state === "ready") {
       const release = await acquireControlWait(profile, sessionId, threadId, controller);
@@ -809,9 +820,12 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         }
       } catch { requestFailed = true; }
       finally { release(); }
-      if (requestFailed) {
+      // A 5xx is a failed poll: it waits and backs off like a transport failure.
+      const serverError = !requestFailed && (response?.status ?? 0) >= 500;
+      if (requestFailed || serverError) {
         if (controller.signal.aborted) return;
-        report("codex control", "poll_transport_error");
+        report("codex control", requestFailed ? "poll_transport_error" : `poll_http_${response?.status}`);
+        profile.failingControlPolls.add(controller);
         // Stopping the poller ends the wait at once, so a long backoff cannot hold up shutdown.
         await new Promise<void>(resolvePromise => {
           const finish = () => { clearTimeout(timer); controller.signal.removeEventListener("abort", finish); resolvePromise(); };
@@ -823,6 +837,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         continue;
       }
       transportDelay = retryDelayMs;
+      profile.failingControlPolls.delete(controller);
       if (!response) continue;
       if (response.status === 204) continue;
       if (response.status === 410) return;
@@ -1258,6 +1273,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         accountAlias: profile.identity.accountAlias ?? null, state: profile.state, loaded: profile.loaded.size,
         version: profile.version ?? null, syncFailures: profile.syncFailures,
         lastSyncOkAgoMs: profile.lastSyncOkAt === undefined ? null : Math.max(0, now() - profile.lastSyncOkAt),
+        controlPollFailing: profile.failingControlPolls.size,
       })) };
     },
     close() {
