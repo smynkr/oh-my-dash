@@ -7,7 +7,7 @@ import type { ConsolePreferences, ConsoleViewConfig } from "../src/console-prefe
 import type { DashDB } from "../src/db.ts";
 
 interface TestApp {
-  server: { port: number };
+  server: { port: number | undefined };
   db: DashDB;
   close(): void;
 }

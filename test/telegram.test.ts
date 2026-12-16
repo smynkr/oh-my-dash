@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DashDB, type SessionDTO } from "../src/db.ts";
+import { DashDB, type ResponseDTO, type SessionDTO } from "../src/db.ts";
 import { createTelegram, redact, type TelegramAutopilotOptions } from "../src/telegram.ts";
 import { createReplies } from "../src/replies.ts";
 import { createDashServer } from "../src/server.ts";
@@ -116,7 +116,7 @@ const dto = (status: SessionDTO["status"], overrides: Partial<SessionDTO> = {}):
   key: "synthetic-host|claude|session-1", host: "synthetic-host", harness: "claude", sessionId: "session-1",
   displayName: "Project <one>", project: "project", status, needsReason: status === "needs_input" ? "question" : undefined,
   needsText: status === "needs_input" ? "Can I use <this> & that?" : undefined, backgroundPending: false,
-  interactive: true, alive: true, createdAt: 1, lastActivity: 1, unreadCount: 0, lastResponses: [], ...overrides,
+  interactive: true, alive: true, createdAt: 1, lastActivity: 1, unreadCount: 0, lastResponses: [], turnSeq: 0, ...overrides,
 });
 async function eventually(check: () => boolean, label = "condition") {
   for (let i = 0; i < 1000; i++) {
@@ -174,7 +174,7 @@ async function pairedFixture(options: Parameters<typeof fixture>[0] = {}) {
   await eventually(() => f.telegram.health().state === "ok", "paired poller");
   return f;
 }
-async function topicFixture(options: Omit<Parameters<typeof fixture>[0], "topicsEnabled"> = {}) {
+async function topicFixture(options: Omit<NonNullable<Parameters<typeof fixture>[0]>, "topicsEnabled"> = {}) {
   return pairedFixture({ ...options, topicsEnabled: true, bindings: options.bindings ?? { groupChatId: String(group), topics: defaultTopics } });
 }
 function registerClaudeQuestion(f: Awaited<ReturnType<typeof pairedFixture>>, sessionId: string, questions: AskQuestion[], observe = true) {
@@ -660,7 +660,7 @@ describe("Telegram alerts", () => {
   test("turns mode alerts on working to your_turn", async () => {
     const f = await pairedFixture({ mode: "turns" });
     f.telegram.observe(dto("working"));
-    f.telegram.observe(dto("your_turn", { lastResponses: [{ id: 1, sessionKey: "synthetic-host|claude|session-1", ts: 1, text: "Synthetic answer", seen: false, source: "hook" }] }));
+    f.telegram.observe(dto("your_turn", { lastResponses: [{ id: 1, sessionKey: "synthetic-host|claude|session-1", ts: 1, text: "Synthetic answer", seen: false, source: "hook" } as ResponseDTO] }));
     await apiSettled(() => f.bot.sent.length === 1);
     expect(f.bot.sent[0].text).toContain("✅");
     expect(f.bot.sent[0].text).toContain("Synthetic answer");
@@ -3661,7 +3661,7 @@ describe("Telegram native question answers", () => {
     await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).some(item => item.prompt), "ForceReply prompt");
     const prompt = f.db.telegramQuestionMessagesForQuestion(id).find(item => item.prompt)!;
     f.bot.enqueue(message("My own & free", { message_id: 99, reply_to_message: { message_id: prompt.messageId } }));
-    await apiSettled(() => !f.db.telegramQuestionMessage(chat, prompt.messageId), "custom reply consumed");
+    await apiSettled(() => !f.db.telegramQuestionMessage(String(chat), prompt.messageId), "custom reply consumed");
     expect(f.db.getQuestionInvocation(id, key)?.state).toBe("pending");
 
     tapQuestion(f, "submit-answers", id, 1, "s", q1.messageId);

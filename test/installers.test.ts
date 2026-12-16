@@ -25,13 +25,14 @@ afterEach(async () => { await rm(scratch, { recursive: true, force: true }); });
 
 const args = () => claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:4777/ingest/claude",
   "--host", "synthetic-host", "--question-helper", join(scratch, "question helper.py")]);
-const settingsDoc = async () => JSON.parse(await readFile(settings, "utf8")) as typeof original;
+type HookGroups = Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout?: number; async?: boolean; asyncRewake?: boolean }> }>>;
+const settingsDoc = async () => JSON.parse(await readFile(settings, "utf8")) as Omit<typeof original, "hooks"> & { hooks: HookGroups };
 const backups = async () => (await readdir(scratch)).filter((file) => file.startsWith("settings.json.bak-dash-"));
 
 describe("Claude hook installer", () => {
   test("install adds ten dash groups with a separate async Stop rewake group", async () => {
     await updateSettings(args());
-    const hooks = (await settingsDoc()).hooks as Record<string, Array<{ matcher?: string; hooks: Array<{ command: string; type: string; async?: boolean; timeout?: number }> }>>;
+    const hooks = (await settingsDoc()).hooks;
     const dash = Object.entries(hooks).flatMap(([event, groups]) => groups.filter((group) => group.hooks.some((hook) => hook.command.includes("# dash-hook"))).map((group) => ({ event, group })));
     expect(dash).toHaveLength(10);
     for (const { group } of dash) {

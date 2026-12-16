@@ -14,7 +14,7 @@ export interface LivenessRecord {
 }
 const execFileAsync = promisify(execFile);
 const host = hostname().split(".")[0] || hostname();
-let claudeBinPromise: Promise<string | null> | undefined;
+let claudeBinPromise: Promise<string> | undefined;
 type ResolverExec = (file: string, args: string[], options?: Record<string, unknown>) => Promise<{ stdout: string }>;
 export async function resolveClaudeBin(exec: ResolverExec = execFileAsync, env = process.env, home = homedir()): Promise<string> {
   const configured = env.DASH_CLAUDE_BIN?.trim();

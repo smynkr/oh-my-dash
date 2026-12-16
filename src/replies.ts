@@ -28,6 +28,8 @@ export type RefusalReason = "disabled" | "invalid_key" | "invalid_source" | "inv
   "session_ended" | "claude_dialog" | "omp_approval" | "agy_dialog" | "not_deliverable" | "too_long" | "idea_not_open" |
   "codex_disabled" | "codex_not_owned" | "unsupported_control" | "turn_active" | "stale_codex_turn";
 export type SubmitResult = { ok: true; replyId: number } | { refused: true; reason: RefusalReason };
+/** db.ts ReplyTakeResult with each no-reply kind split out, so the guards below narrow it. */
+type LeaseResult = { kind: "taken" | "leased"; reply: Reply } | { kind: "stale"; reply: Reply } | { kind: "not_ready" } | { kind: "unavailable" };
 export type RegisterQuestionArgs = { event: NormalizedEvent; id: string; toolUseId: string; timeoutMs: number };
 export type QuestionSubmitArgs = { key: string; questionId: string; answers: unknown; source: ReplySource; actor: string; listener?: Listener };
 export type QuestionSubmitResult = { ok: true } | { refused: true; reason: "disabled" | "invalid_key" | "invalid_question" | "invalid_source" | "invalid_actor" | "session_not_found" | "session_ended" | "stale_question" };
@@ -51,8 +53,8 @@ export interface RepliesOptions {
   setTimer?: (fn: () => void, ms: number) => () => void;
   onQueued?: (reply: Reply) => void;
   onQuestionOutcome?: (source: ReplySource, questionId: string) => void;
-  onOutcome?: (reply: Reply, outcome: Outcome, dto?: SessionDTO) => void;
-  send?: (dto: SessionDTO, kind?: string, force?: boolean) => void;
+  onOutcome?: (reply: Reply, outcome: Outcome, dto?: SessionDTO | null) => void;
+  send?: (dto: SessionDTO, kind?: EventKind, force?: boolean) => void;
   onWaiterChange?: (sessionKey: string) => void;
   autopilotDelivery?: (reply: Reply) => AutopilotDelivery | null;
   autopilotAllowed?: (sessionKey: string, goalId: number) => boolean;
@@ -111,7 +113,7 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
     pending.resolve(result);
     onWaiterChange?.(waiter.key);
   };
-  const outcome = (reply: Reply, state: Outcome, dto?: SessionDTO) => {
+  const outcome = (reply: Reply, state: Outcome, dto?: SessionDTO | null) => {
     counts[state]++;
     onOutcome?.(reply, state, dto);
   };
@@ -145,7 +147,7 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
           continue;
         }
       }
-      const result = waiter.harness === "claude"
+      const result: LeaseResult = waiter.harness === "claude"
         ? db.takeQueuedForClaude(key, reply.id, dto.turnSeq, now())
         : waiter.harness === "codex"
           ? db.leaseQueuedForCodex(key, reply.id, waiter.waiterId, now(), waiter.commitCapable)
@@ -302,7 +304,7 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
     send?.(result.dto,"question");
     return { ok:true,questionId:id,expiresAt:registeredAt+timeoutMs };
   };
-  const cancelled = (items: Reply[], dto?: SessionDTO) => {
+  const cancelled = (items: Reply[], dto?: SessionDTO | null) => {
     for (const reply of items) { leases.delete(reply.id); outcome(reply, "cancelled", dto ?? db.getSession(reply.sessionKey)); }
     return items;
   };

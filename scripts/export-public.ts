@@ -49,6 +49,17 @@ export function denyHits(path: string, text: string, patterns: RegExp[]): string
   return text.split("\n").flatMap((line, n) => patterns.some(p => p.test(line)) ? [`${path}:${n + 1}`] : []);
 }
 
+/**
+ * The texts a file is scanned as. A file without NUL bytes is read as UTF-8. One with NUL bytes is binary data or text in a
+ * wide encoding (UTF-16, UTF-32): it is read as latin1, where ASCII inside binary data still matches, and a second time with
+ * the NUL bytes removed, which turns ASCII text in a wide encoding back into text the patterns match.
+ */
+export function scanTexts(bytes: Uint8Array): string[] {
+  if (!bytes.includes(0)) return [new TextDecoder().decode(bytes)];
+  const latin1 = new TextDecoder("latin1" as Bun.Encoding).decode(bytes);
+  return [latin1, latin1.replaceAll("\0", "")];
+}
+
 export async function exportPublic(args: Args): Promise<string[]> {
   const repo = resolve(args.repo), target = resolve(args.target);
   const exportPaths = args.includeDocs ? [...EXPORT_PATHS, ...PUBLIC_DOC_PATHS] : EXPORT_PATHS;
@@ -85,16 +96,16 @@ export async function exportPublic(args: Args): Promise<string[]> {
 
   const deny = await loadDenyPatterns(repo);
   const audited = new Map([...files, ...retainedPublic]);
-  // Paths are scanned as well as contents; binary files are decoded as latin1 so ASCII identifiers inside them still match.
+  // Paths are scanned as well as contents. Removing NUL bytes keeps the newlines, so a hit has the same line in both texts.
   const hits = [...audited].flatMap(([path, file]) => [
     ...(deny.some(p => p.test(path)) ? [`${path}:path`] : []),
-    ...denyHits(path, new TextDecoder(file.bytes.includes(0) ? "latin1" : "utf-8").decode(file.bytes), deny),
+    ...new Set(scanTexts(file.bytes).flatMap(text => denyHits(path, text, deny))),
   ]);
   if (hits.length) throw new Error(`private identifiers in export (strip them first): ${hits.join(", ")}`);
   // gitleaks scans a staged copy of the exported + public-owned bytes; the target is only written once that is clean.
   const staging = await mkdtemp(join(tmpdir(), "dash-export-"));
   try {
-    await writeTree(staging, audited);
+    await stageForScan(staging, audited);
     const scan = Bun.spawnSync(["gitleaks", "dir", "--no-banner", "--redact", "--exit-code", "1", staging], { stdout: "pipe", stderr: "pipe" });
     if (scan.exitCode !== 0) throw new Error(`gitleaks blocked the export (exit ${scan.exitCode}); run \`gitleaks dir --redact\` on an export for details`);
   } finally { await rm(staging, { recursive: true, force: true }); }
@@ -104,6 +115,17 @@ export async function exportPublic(args: Args): Promise<string[]> {
   for (const path of existing) if (!files.has(path)) await rm(join(target, path), { force: true });
   await writeTree(target, files);
   return git(target, ["status", "--porcelain"]).toString().split("\n").filter(Boolean);
+}
+
+/**
+ * Writes what gitleaks scans: every file as it is and, because gitleaks does not read text in a wide encoding, every
+ * file with NUL bytes a second time without them. The two copies go to sibling directories, so no path in one can
+ * replace a file of the other.
+ */
+export async function stageForScan(root: string, files: Map<string, { bytes: Uint8Array; mode: string }>) {
+  await writeTree(join(root, "as-exported"), files);
+  await writeTree(join(root, "without-nul"), new Map([...files].filter(([, file]) => file.bytes.includes(0))
+    .map(([path, file]) => [path, { ...file, bytes: file.bytes.filter(byte => byte !== 0) }])));
 }
 
 async function writeTree(root: string, files: Map<string, { bytes: Uint8Array; mode: string }>) {

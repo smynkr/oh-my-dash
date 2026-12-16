@@ -1,9 +1,9 @@
 import { test, expect } from "bun:test";
-import { parseClaudeAgents, pollClaudeAgents, resolveClaudeBin } from "../src/liveness.ts";
+import { parseClaudeAgents, pollClaudeAgents, resolveClaudeBin, type LivenessRecord } from "../src/liveness.ts";
 
 test("Claude agent parser accepts both response shapes and rejects other data", () => {
   const agent = { sessionId: "synthetic-s1", pid: 10, cwd: "/synthetic", name: "Test", status: "idle" };
-  const expected = [{ host: "peer1", harness: "claude", sessionId: "synthetic-s1", pid: 10, cwd: "/synthetic", name: "Test", detail: "idle" }];
+  const expected: LivenessRecord[] = [{ host: "peer1", harness: "claude", sessionId: "synthetic-s1", pid: 10, cwd: "/synthetic", name: "Test", detail: "idle" }];
   expect(parseClaudeAgents([agent, { pid: 12 }], "peer1")).toEqual(expected);
   expect(parseClaudeAgents({ agents: [agent] }, "peer1")).toEqual(expected);
   expect(() => parseClaudeAgents({ foo: 1 }, "peer1")).toThrow("Invalid Claude agents response");

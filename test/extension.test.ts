@@ -89,7 +89,7 @@ const syntheticAskQuestions = [
     expect(posts[0].body).toMatchObject({ host: expect.any(String), harness: "omp", sessionId: "synthetic-session", kind: "question", cwd: "/synthetic/project", title: "Synthetic title", text: "Choose a synthetic route?\nChoose synthetic flags?", interactive: true });
     expect(posts[0].body.questionIdentity).toMatch(/^[A-Za-z0-9_-]{32}$/);
     expect(posts[0].body.questionData).toEqual(syntheticAskQuestions);
-    expect(posts[0].url).toBe(process.env.DASH_URL);
+    expect(posts[0].url).toBe(process.env.DASH_URL!);
     expect(posts[0].options.method).toBe("POST");
     expect(posts[0].options.signal).toBeInstanceOf(AbortSignal);
   });
@@ -134,7 +134,7 @@ const syntheticAskQuestions = [
   });
 
   test("fetch failure never escapes an event handler", () => {
-    globalThis.fetch = (() => { throw new Error("synthetic fetch failure"); }) as typeof fetch;
+    globalThis.fetch = (() => { throw new Error("synthetic fetch failure"); }) as unknown as typeof fetch;
     expect(() => fire("session_start")).not.toThrow();
   });
 
@@ -495,7 +495,7 @@ const syntheticAskQuestions = [
   test("a resumed session the hub still counts as ended keeps asking for replies until the hub has it back", async () => {
     const originalSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
-    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
       delays.push(Number(delay));
       return originalSetTimeout(callback, 0, ...args);
     }) as typeof setTimeout;
@@ -538,7 +538,7 @@ const syntheticAskQuestions = [
   test("polling a session the hub keeps ended slows to once a minute and stops when the terminal leaves it", async () => {
     const originalSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
-    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
       delays.push(Number(delay));
       return originalSetTimeout(callback, 0, ...args);
     }) as typeof setTimeout;
@@ -701,7 +701,7 @@ const syntheticAskQuestions = [
 
   test("idle dashboard reply commits before injection with the source prefix and acknowledges sent", async () => {
     const sends: unknown[][] = [];
-    const calls: Array<{ url: string; body?: string; method?: string; headers?: HeadersInit }> = [];
+    const calls: Array<{ url: string; body?: string; method?: string; headers?: Bun.HeadersInit }> = [];
     const sequence: string[] = [];
     let waits = 0;
     process.env.DASH_HOST = "WORKSTATION";
@@ -834,7 +834,7 @@ const syntheticAskQuestions = [
       fire("session_start", {}, ctx);
       await sent.promise;
       expect(sends).toEqual(["[dash autopilot, not the owner]:\nsynthetic recommendation"]);
-      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as typeof fetch;
+      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as unknown as typeof fetch;
       expect(await handlers.get("tool_call")!({ toolName: "Bash", args: { command: "echo safe" } }, ctx))
         .toMatchObject({ block: true });
 
@@ -853,14 +853,14 @@ const syntheticAskQuestions = [
     process.env.HOME = home;
     try {
       extension({ on: (name, handler) => handlers.set(name, handler) });
-      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as typeof fetch;
+      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as unknown as typeof fetch;
       expect(await handlers.get("tool_call")!(
         { toolName: "Bash", args: { command: "echo safe" } }, interactiveCtx,
       )).toMatchObject({
         block: true, reason: "dash hub unreachable; autopilot state unconfirmed, ask the owner",
       });
 
-      globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 404 }))) as typeof fetch;
+      globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 404 }))) as unknown as typeof fetch;
       expect(await handlers.get("tool_call")!(
         { toolName: "Bash", args: { command: "echo safe" } }, interactiveCtx,
       )).toMatchObject({
@@ -869,12 +869,12 @@ const syntheticAskQuestions = [
 
       globalThis.fetch = (() => Promise.resolve(Response.json({
         active_goal: false, goal_id: null, expires_at: null, remaining_ttl_ms: 0,
-      }))) as typeof fetch;
+      }))) as unknown as typeof fetch;
       expect(await handlers.get("tool_call")!(
         { toolName: "Bash", args: { command: "echo safe" } }, interactiveCtx,
       )).toBeUndefined();
 
-      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as typeof fetch;
+      globalThis.fetch = (() => { throw new Error("synthetic hub outage"); }) as unknown as typeof fetch;
       expect(await handlers.get("tool_call")!(
         { toolName: "Bash", args: { command: "echo safe" } }, interactiveCtx,
       )).toMatchObject({
@@ -954,7 +954,7 @@ const syntheticAskQuestions = [
     let commits = 0;
     const sends: unknown[][] = [];
     Date.now = () => fakeNow;
-    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
       fakeNow += Number(delay) || 0;
       return originalSetTimeout(callback, 0, ...args);
     }) as typeof setTimeout;
@@ -1140,7 +1140,7 @@ const syntheticAskQuestions = [
   test("404 backs off for 300 seconds and 409 stops polling", async () => {
     const originalSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
-    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
       delays.push(Number(delay));
       return originalSetTimeout(callback, 60_000, ...args);
     }) as typeof setTimeout;

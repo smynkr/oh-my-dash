@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { isIP } from "node:net";
 import { DashDB, type Idea, type Reply, type SearchOptions, type SessionDTO, type SourceReportRecord, type SourceSessionMetadata } from "./db.ts";
 import { createTelegram, type TelegramOptions } from "./telegram.ts";
-import { createReplies, cleanMessageText, MAX_MESSAGE_CHARS, messageTtlFromEnv, type AutopilotDelivery } from "./replies.ts";
+import { createReplies, cleanMessageText, MAX_MESSAGE_CHARS, messageTtlFromEnv, type AutopilotDelivery, type QuestionSubmitResult, type SubmitResult } from "./replies.ts";
 import { createJudge, type Judge } from "./judge.ts";
 import { createExtraction } from "./extraction.ts";
 import { normalizeClaude, normalizeOmp, normalizeCodex, normalizeAgy, normalizeAccountAlias, localHost, type EventKind, type Harness } from "./normalize.ts";
@@ -30,7 +30,9 @@ const staticFiles: Record<string, [string, string]> = {
   "/vendor/marked.js": [join(root, "node_modules/marked/lib/marked.umd.js"), "text/javascript; charset=utf-8"],
   "/vendor/purify.js": [join(root, "node_modules/dompurify/dist/purify.min.js"), "text/javascript; charset=utf-8"],
 };
-const headers = (extra: HeadersInit = {}) => ({ "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", ...extra });
+/** Gives a result union's refused members `ok?: undefined` so `result.ok` narrows it. */
+type OkDiscriminated<T> = T extends { ok: true } ? T : T & { ok?: undefined };
+const headers = (extra: Record<string, string> = {}) => ({ "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", ...extra });
 const json = (payload: unknown, status = 200) => new Response(JSON.stringify(payload), { status, headers: headers({ "Content-Type": "application/json" }) });
 const ack = () => new Response("{}", { status: 200, headers: headers({ "Content-Type": "application/json" }) });
 const jsonContentType = (value: string | null) => /^application\/json(?:\s*;\s*charset\s*=\s*[^;\s]+)?$/i.test(value ?? "");
@@ -405,7 +407,7 @@ export function createDashServer(options: ServerOptions = {}) {
       if (!message || !session || session.status !== "your_turn" || session.turnSeq !== decision.turnSeq || !replies || !actor) return false;
       const claimedAt = now();
       if (!autopilotStore.claimSuggestion(id,claimedAt)) return false;
-      const submitted = replies.submit({key:decision.sessionKey,text:message,source:"telegram",actor,expectedTurn:decision.turnSeq,listener:"telegram"});
+      const submitted: OkDiscriminated<SubmitResult> = replies.submit({key:decision.sessionKey,text:message,source:"telegram",actor,expectedTurn:decision.turnSeq,listener:"telegram"});
       if (!submitted.ok) { autopilotStore.releaseSuggestionClaim(id,claimedAt); return false; }
       return true;
     },
@@ -524,7 +526,7 @@ export function createDashServer(options: ServerOptions = {}) {
   let peers: Map<string, string>;
   try { peers = allowedPeers(process.env.DASH_ALLOWED_PEERS ?? ""); }
   catch (error) { replies?.close(); clearInterval(heartbeat); db.close(); throw error; }
-  const handle = async (request: Request, port: number, disableTimeout: () => void, listener: "loopback" | "tailnet") => {
+  const handle = async (request: Request, port: number | undefined, disableTimeout: () => void, listener: "loopback" | "tailnet"): Promise<Response> => {
     const url = new URL(request.url);
     const path = url.pathname;
     const ingestPath = path.startsWith("/ingest/");
@@ -647,7 +649,7 @@ export function createDashServer(options: ServerOptions = {}) {
           decision = autopilotDialogs.resolveDelayedAnswer(hookRequest);
         }
         if (decision.action === "answer") {
-          const result = replies.submitQuestion({key,questionId:body.invocationId,answers:decision.answers,
+          const result: OkDiscriminated<QuestionSubmitResult> = replies.submitQuestion({key,questionId:body.invocationId,answers:decision.answers,
             source:"autopilot",actor:`autopilot:goal:${decision.autopilot.goal_id}`,listener:"internal"});
           if (!result.ok) return json({ action:"release" });
           if (!replies.consumeQuestionForHook(body.invocationId,key,body.toolUseId)) {
@@ -1085,7 +1087,7 @@ export function createDashServer(options: ServerOptions = {}) {
           `web:${(peers.get(peer) === "*" ? peer : peers.get(peer) ?? "remote").replace(/[^A-Za-z0-9_-]/g,"-")}`.slice(0,128);
         const claimedAt = now();
         if (!autopilotStore.claimSuggestion(id,claimedAt)) return json({ error:"suggestion already handled" },409);
-        const result = replies.submit({ key:decision.sessionKey,text:body.text,source:"web",actor,expectedTurn:decision.turnSeq,listener });
+        const result: OkDiscriminated<SubmitResult> = replies.submit({ key:decision.sessionKey,text:body.text,source:"web",actor,expectedTurn:decision.turnSeq,listener });
         if (!result.ok) {
           autopilotStore.releaseSuggestionClaim(id,claimedAt);
           return json({ error:"suggestion could not be queued",reason:result.reason },409);

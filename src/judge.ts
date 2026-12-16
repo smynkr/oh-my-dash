@@ -132,7 +132,7 @@ export function createJudge(options: { bin?: string; dataDir?: string; maxConcur
     if (closed) throw new JudgeError("closed");
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const dir = await mkdtemp(join(root, "j-"));
-    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    let proc: Bun.Subprocess<"pipe", "ignore", "pipe"> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false, cancelled = false, usageLimit = false;
     // codex runs in its own process group, so a timeout or close() also stops the commands it started.

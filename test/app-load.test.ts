@@ -292,8 +292,9 @@ test("console history requests the compound cursor at the oldest retained respon
   const urls: string[] = [];
   const load = new Function("consoleState", "responsesOf", "byId", "renderConsoleHistory", "fetch",
     `${script.slice(start, end)} return loadConsoleHistory;`)(
-      consoleState, session => session.lastResponses, (value, key) => value[key], () => {},
-      async url => {
+      consoleState, (session: { lastResponses: { ts: number; id: number }[] }) => session.lastResponses,
+      (value: Record<string, unknown>, key: string) => value[key], () => {},
+      async (url: string) => {
         urls.push(url);
         return { ok: true, json: async () => ({ responses: [], hasMore: false }) };
       }) as () => Promise<void>;
