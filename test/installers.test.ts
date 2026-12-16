@@ -133,6 +133,37 @@ describe("Claude hook installer", () => {
     expect(await Bun.file(join(scripts,"claude-autopilot-fence.py")).exists()).toBe(true);
     expect(await Bun.file(join(scripts,"autopilot_fence_cache.py")).exists()).toBe(true);
   });
+  test("dropping the dialog opt-in removes the cache from a dialog directory nothing else uses", async () => {
+    const dialogs = join(scratch,"dialog only scripts");
+    const scripts = join(scratch,"fence scripts");
+    const paths = ["--url","http://127.0.0.1:4777/ingest/claude","--host","synthetic-host",
+      "--autopilot-dialog-helper",join(dialogs,"claude-autopilot-dialog.py"),
+      "--autopilot-fence-helper",join(scripts,"claude-autopilot-fence.py"),"--reply-script",join(scripts,"reply-wait.sh")];
+    await updateSettings(claudeArgs([...paths,"--autopilot-dialogs"]));
+    expect(await Bun.file(join(dialogs,"autopilot_fence_cache.py")).exists()).toBe(true);
+    await updateSettings(claudeArgs([...paths,"--autopilot"]));
+    expect(await Bun.file(join(dialogs,"claude-autopilot-dialog.py")).exists()).toBe(false);
+    expect(await Bun.file(join(dialogs,"autopilot_fence_cache.py")).exists()).toBe(false);
+    expect(await Bun.file(join(scripts,"claude-autopilot-fence.py")).exists()).toBe(true);
+    expect(await Bun.file(join(scripts,"autopilot_fence_cache.py")).exists()).toBe(true);
+    await updateSettings({ ...claudeArgs([...paths,"--autopilot"]), uninstall:true });
+    expect(await Bun.file(join(scripts,"autopilot_fence_cache.py")).exists()).toBe(false);
+    expect(await settingsDoc()).toEqual(original);
+  });
+  test("dropping the dialog opt-in keeps the cache beside a reply waiter in the dialog directory, unless the waiter goes too", async () => {
+    const dialogs = join(scratch,"dialog and reply scripts");
+    const paths = ["--url","http://127.0.0.1:4777/ingest/claude","--host","synthetic-host",
+      "--autopilot-dialog-helper",join(dialogs,"claude-autopilot-dialog.py"),"--reply-script",join(dialogs,"reply-wait.sh"),
+      "--autopilot-fence-helper",join(scratch,"fence scripts","claude-autopilot-fence.py")];
+    await updateSettings(claudeArgs([...paths,"--autopilot-dialogs"]));
+    await updateSettings(claudeArgs([...paths,"--autopilot"]));
+    expect(await Bun.file(join(dialogs,"claude-autopilot-dialog.py")).exists()).toBe(false);
+    expect(await Bun.file(join(dialogs,"autopilot_fence_cache.py")).exists()).toBe(true);
+    await updateSettings(claudeArgs([...paths,"--autopilot-dialogs"]));
+    await updateSettings(claudeArgs([...paths,"--autopilot","--no-reply"]));
+    expect(await Bun.file(join(dialogs,"autopilot_fence_cache.py")).exists()).toBe(false);
+    expect(await Bun.file(join(scratch,"fence scripts","autopilot_fence_cache.py")).exists()).toBe(true);
+  });
   test("autopilot dialog opt-in also installs the deny fence and shared cache", async () => {
     const scripts = join(scratch,"dialog scripts");
     const dialogHelper = join(scripts,"claude-autopilot-dialog.py");
