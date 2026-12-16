@@ -300,7 +300,8 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   // Removal cannot tell whether the earlier install had a reply waiter, so it always looks beside the reply script.
   const cacheStale = new Set<string>();
   if (removeCache && removeFenceHelper) cacheStale.add(dirname(args.autopilotFenceHelper)).add(dirname(args.replyScript));
-  if (removeCache && removeDialogHelper) cacheStale.add(dirname(args.autopilotDialogHelper));
+  // The dialog helper can go while the fence stays. Its copy goes with it unless this run still wants one there.
+  if (removeDialogHelper && !cacheWanted.has(dirname(args.autopilotDialogHelper))) cacheStale.add(dirname(args.autopilotDialogHelper));
   if (args.dryRun) return { output, changed };
   if (!args.uninstall && args.remoteQuestions) await installQuestionHelper(args.questionHelper);
   if (!args.uninstall && args.autopilotDialogs)
