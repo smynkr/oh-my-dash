@@ -1087,11 +1087,20 @@
   async function decideApproval(key, approval, action) {
     if (state.replyPending.has(key)) return;
     const stale = 'Out of date: this permission request was answered, replaced or expired';
-    const session = state.sessions.find(item => responseKey(item) === key);
-    if (!session || !(session.approvals || []).some(item => item.id === approval.id && item.inputHash === approval.inputHash)) {
+    const pendingSession = () => {
+      const found = state.sessions.find(item => responseKey(item) === key);
+      return found && (found.approvals || []).some(item => item.id === approval.id && item.inputHash === approval.inputHash) ? found : undefined;
+    };
+    let session = pendingSession();
+    // An older list fetch can land after a newer live update and briefly drop a request that is still pending, so
+    // reload and check again before calling it out of date. The hub checks the id and input hash again either way.
+    if (!session) {
       await loadSessions().catch(() => {});
-      replyNotice(key, stale);
-      return;
+      session = pendingSession();
+      if (!session || state.replyPending.has(key)) {
+        if (!session) replyNotice(key, stale);
+        return;
+      }
     }
     state.replyNotices.delete(key);
     state.replyPending.add(key);

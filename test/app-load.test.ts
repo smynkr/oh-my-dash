@@ -394,3 +394,42 @@ test("permission prompts point at the approval panel only when one is pending", 
   expect(copy({ ...session, approvals: [{ id: "a" }] })).toBe("Approve or deny the permission request above, or answer in the terminal");
   expect(copy({ ...session, needsReason: "elicitation_dialog" })).toBe("Answer in the terminal or Remote Control");
 });
+test("an approval click rechecks after a reload before calling the request out of date", async () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const start = script.indexOf("  async function decideApproval(");
+  const end = script.indexOf("\n  }\n", start) + 4;
+  expect(start).toBeGreaterThan(0);
+  const approval = { id: "a".repeat(43), inputHash: "f".repeat(64) };
+  const live = { key: "host|claude|s1", approvals: [approval] }, dropped = { key: "host|claude|s1", approvals: [] };
+  const run = (afterReload: Record<string, unknown>) => {
+    const state = { sessions: [dropped] as Record<string, unknown>[], replyPending: new Set<string>(), replyNotices: new Map() };
+    const notices: string[] = [], posts: [string, unknown][] = [];
+    let reloads = 0;
+    const decide = new Function("state", "responseKey", "loadSessions", "replyNotice", "patchSessionCard", "postJson",
+      `${script.slice(start, end)} return decideApproval;`)(
+      state, (session: { key: string }) => session.key,
+      async () => { reloads++; state.sessions = [afterReload]; return true; },
+      (_key: string, text: string) => notices.push(text), () => {},
+      async (url: string, body: unknown) => { posts.push([url, body]); return { ok: true, status: 200 }; },
+    ) as (key: string, approval: unknown, action: string) => Promise<void>;
+    return { decide, notices, posts, reloads: () => reloads };
+  };
+  // A list fetch that landed late dropped the request, but it is still pending: the decision goes through.
+  const stillPending = run(live);
+  await stillPending.decide(live.key, approval, "allow");
+  // One reload to recheck, one after the decision is sent.
+  expect(stillPending.reloads()).toBe(2);
+  expect(stillPending.posts).toEqual([[`/api/sessions/${encodeURIComponent(live.key)}/approval`,
+    { approvalId: approval.id, decision: "allow", inputHash: approval.inputHash }]]);
+  expect(stillPending.notices[0]).toBe("Approved once. If the terminal answered first, Claude ignores it.");
+  // Gone after the reload too: out of date, and nothing is sent.
+  const gone = run(dropped);
+  await gone.decide(live.key, approval, "allow");
+  expect(gone.posts).toEqual([]);
+  expect(gone.notices).toEqual(["Out of date: this permission request was answered, replaced or expired"]);
+  // A changed input under the same id is not the request the owner saw.
+  const changed = run({ key: live.key, approvals: [{ ...approval, inputHash: "e".repeat(64) }] });
+  await changed.decide(live.key, approval, "deny");
+  expect(changed.posts).toEqual([]);
+  expect(changed.notices).toEqual(["Out of date: this permission request was answered, replaced or expired"]);
+});

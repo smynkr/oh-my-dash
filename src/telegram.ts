@@ -15,7 +15,8 @@ import { approvalPreview, hasDeceptiveCharacters, replaceDeceptive, type Approva
 export { redact } from "./redact.ts";
 
 type Mode = "input" | "turns" | "off";
-type State = "disabled" | "no_token" | "bad_token" | "webhook_conflict" | "poll_conflict" | "unpaired" | "ok" | "error";
+// `starting` lasts until the first token read and bot check finish, so a fresh restart is not reported as a missing token.
+type State = "disabled" | "starting" | "no_token" | "bad_token" | "webhook_conflict" | "poll_conflict" | "unpaired" | "ok" | "error";
 export type Destination = { chatId: string; threadId: number | null; name: string | null };
 type SentMessage = { chatId: string; threadId: number | null; messageId: number };
 type Outcome = "delivered" | "expired" | "cancelled";
@@ -119,9 +120,16 @@ const PICKER_ROWS = 8;
 const cpClip = (text: string, cap: number) => { const cps = [...text]; return cps.length <= cap ? text : `${cps.slice(0, cap - 1).join("")}…`; };
 const questionCode = /^q:([A-Za-z0-9_-]{8,43}):(0|[1-9]\d?):(c|s|x|0|[1-9]\d?)$/;
 const approvalCode = /^pa:([A-Za-z0-9_-]{43}):([adt])$/;
-// Approve is offered in Telegram only when the whole input fits on the card unmasked.
+// Approve is offered in Telegram only when the whole input fits on the card unmasked. Both caps count UTF-16 units, as
+// Telegram's 4096 limit and `visible` do, so an input of emoji cannot pass the cap and still overflow the card.
 const APPROVAL_PREVIEW_CHARS = 3000;
 const APPROVAL_CWD_CHARS = 200;
+const unitClip = (text: string, cap: number) => {
+  if (text.length <= cap) return text;
+  let end = cap - 1;
+  if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+  return `${text.slice(0, end)}…`;
+};
 // Line breaks and tabs in a working directory. They are not hidden characters, but on one card line they would make
 // a path read as a different one, so they withhold Approve and show as marks.
 const CWD_BREAKS = /[\t\n\u2028\u2029]/u, CWD_BREAKS_ALL = new RegExp(CWD_BREAKS.source, "gu");
@@ -215,7 +223,7 @@ export function createTelegram(opts: TelegramOptions) {
   const rawUrgentMinutes = Number(process.env.DASH_TG_URGENT_AFTER_MIN ?? "30");
   const urgentMinutes = Number.isInteger(rawUrgentMinutes) && rawUrgentMinutes >= 1 && rawUrgentMinutes <= 1440 ? rawUrgentMinutes : 30;
   const urgentThresholdMs = urgentMinutes * 60_000;
-  let state: State = base ? "no_token" : "disabled";
+  let state: State = base ? "starting" : "disabled";
   let mode = validMode(db.getSetting("telegram.mode"));
   let chatId = db.getSetting("telegram.chat_id"), userId = db.getSetting("telegram.user_id");
   let botUsername: string | null = null, token: string | undefined;
@@ -1341,17 +1349,17 @@ export function createTelegram(opts: TelegramOptions) {
     // and tabs are kept and shown as marks, never folded into spaces, so a path cannot read as a different one.
     const cwd = approval.cwd ?? "", maskedCwd = redact(cwd);
     // Approve needs the owner to see exactly what runs: everything shown, nothing masked, nothing hidden or reordered.
-    const withheld = [...preview].length > APPROVAL_PREVIEW_CHARS ? "the input is too long to show in full" :
+    const withheld = preview.length > APPROVAL_PREVIEW_CHARS ? "the input is too long to show in full" :
       masked !== preview ? "part of the input is masked as a possible secret" :
-      [...cwd].length > APPROVAL_CWD_CHARS ? "the working directory is too long to show in full" :
+      cwd.length > APPROVAL_CWD_CHARS ? "the working directory is too long to show in full" :
       maskedCwd !== cwd ? "the working directory is masked as a possible secret" :
       hasDeceptiveCharacters(preview) || hasDeceptiveCharacters(cwd) ? "the input contains hidden or control characters" :
       CWD_BREAKS.test(cwd) ? "the working directory contains a line break or tab" : null;
-    const shown = cpClip(replaceDeceptive(masked, () => "�"), APPROVAL_PREVIEW_CHARS);
+    const shown = unitClip(replaceDeceptive(masked, () => "�"), APPROVAL_PREVIEW_CHARS);
     const text = [
       `<b>🔐 Permission request · ${escapeHtml(cpClip(dto.displayName, 60))}</b>`,
       `${escapeHtml(dto.host)} · <code>${escapeHtml(approval.toolName)}</code>${approval.permissionMode ? ` · ${escapeHtml(approval.permissionMode)} mode` : ""}`,
-      ...(cwd ? [`<code>${escapeHtml(cpClip(replaceDeceptive(maskedCwd, () => "�").replace(CWD_BREAKS_ALL, "�"), APPROVAL_CWD_CHARS))}</code>`] : []),
+      ...(cwd ? [`<code>${escapeHtml(unitClip(replaceDeceptive(maskedCwd, () => "�").replace(CWD_BREAKS_ALL, "�"), APPROVAL_CWD_CHARS))}</code>`] : []),
       `<pre>${escapeHtml(shown)}</pre>`,
       ...(withheld ? [`Approve is not offered here: ${withheld}. Approve it in the dash console or in the terminal.`] : []),
     ].join("\n");
