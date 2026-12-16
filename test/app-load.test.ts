@@ -401,14 +401,24 @@ test("an approval click rechecks after a reload before calling the request out o
   expect(start).toBeGreaterThan(0);
   const approval = { id: "a".repeat(43), inputHash: "f".repeat(64) };
   const live = { key: "host|claude|s1", approvals: [approval] }, dropped = { key: "host|claude|s1", approvals: [] };
-  const run = (afterReload: Record<string, unknown>) => {
+  // reload: "applied" replaces the list; "failed" rejects and "superseded" (a newer fetch started) resolves false,
+  // both leaving the list as it was, as loadSessions does.
+  const run = (afterReload: Record<string, unknown>, otherStartsDuringReload = false,
+    reload: "applied" | "failed" | "superseded" = "applied") => {
     const state = { sessions: [dropped] as Record<string, unknown>[], replyPending: new Set<string>(), replyNotices: new Map() };
     const notices: string[] = [], posts: [string, unknown][] = [];
     let reloads = 0;
     const decide = new Function("state", "responseKey", "loadSessions", "replyNotice", "patchSessionCard", "postJson",
       `${script.slice(start, end)} return decideApproval;`)(
       state, (session: { key: string }) => session.key,
-      async () => { reloads++; state.sessions = [afterReload]; return true; },
+      async () => {
+        reloads++;
+        if (reloads === 1 && reload === "failed") throw new Error("sessions 502");
+        if (reloads === 1 && reload === "superseded") return false;
+        state.sessions = [afterReload];
+        if (otherStartsDuringReload) state.replyPending.add(String(afterReload.key));
+        return true;
+      },
       (_key: string, text: string) => notices.push(text), () => {},
       async (url: string, body: unknown) => { posts.push([url, body]); return { ok: true, status: 200 }; },
     ) as (key: string, approval: unknown, action: string) => Promise<void>;
@@ -432,4 +442,19 @@ test("an approval click rechecks after a reload before calling the request out o
   await changed.decide(live.key, approval, "deny");
   expect(changed.posts).toEqual([]);
   expect(changed.notices).toEqual(["Out of date: this permission request was answered, replaced or expired"]);
+  // Another decision started while this click reloaded: it reports its own result, so this click sends and shows nothing,
+  // whether or not the reload still lists the request.
+  for (const afterReload of [dropped, live]) {
+    const overlapped = run(afterReload, true);
+    await overlapped.decide(live.key, approval, "allow");
+    expect(overlapped.posts).toEqual([]);
+    expect(overlapped.notices).toEqual([]);
+  }
+  // A reload that failed or was superseded did not confirm anything: say so, rather than calling the request out of date.
+  for (const reload of ["failed", "superseded"] as const) {
+    const unchecked = run(dropped, false, reload);
+    await unchecked.decide(live.key, approval, "allow");
+    expect(unchecked.posts).toEqual([]);
+    expect(unchecked.notices).toEqual(["Could not check this permission request. Try again."]);
+  }
 });
