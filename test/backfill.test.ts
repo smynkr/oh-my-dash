@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseClaudeTranscript, parseOmpTranscript, scanBackfill } from "../src/backfill.ts";
+import { parseAgyTranscript, parseClaudeTranscript, parseOmpTranscript, scanBackfill } from "../src/backfill.ts";
 
 let dir: string;
 const line = (entry: unknown) => `${JSON.stringify(entry)}\n`;
@@ -69,6 +69,32 @@ describe("Claude transcript backfill", () => {
     expect(result?.responses.map(r => r.text)).toEqual([
       "tail response one", "tail response two", "tail response three",
     ]);
+  });
+
+  test("recovers an oversized final message when only a non-message line follows it in the first tail", () => {
+    // The first 4 MiB tail parses the trailing system line but no user or assistant message, so the wider read must run.
+    const big = "y".repeat(5 * 1024 * 1024);
+    const path = file("oversized-final.jsonl", [
+      { type: "progress", entrypoint: "cli" },
+      claudeUser(1), claudeAssistant(1, "big", [text(big)]),
+      { type: "system", subtype: "synthetic", content: "trailing non-message line" },
+    ]);
+    expect(parseClaudeTranscript(path)?.responses.map(r => r.text)).toEqual([big]);
+  });
+});
+
+describe("agy transcript backfill", () => {
+  test("recovers an oversized final planner response when only a non-message step follows it in the first tail", () => {
+    const big = "z".repeat(5 * 1024 * 1024);
+    const dirPath = join(dir, "brain", "synthetic-agy", ".system_generated", "logs");
+    mkdirSync(dirPath, { recursive: true });
+    const path = join(dirPath, "transcript.jsonl");
+    writeFileSync(path, [
+      { step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nsynthetic prompt\n</USER_REQUEST>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", content: big },
+      { step_index: 2, type: "SYSTEM_MESSAGE", content: "trailing non-message step" },
+    ].map(line).join(""));
+    expect(parseAgyTranscript(path, { sessionId: "synthetic-agy" })?.responses.map(r => r.text)).toEqual([big]);
   });
 });
 

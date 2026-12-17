@@ -5,7 +5,7 @@
   const sessionsNode = $('#sessions');
   const timelineNode = $('#timeline');
   const state = { sessions: [], timeline: [], before: null, timelineDone: false, timelineLoading: false, expanded: new Set(), priorStatus: new Map(), view: 'console', source: null, drafts: new Map(), replyStates: new Map(), replyFetchVersion: new Map(), replyNotices: new Map(), replyPending: new Set(), cancelPending: new Set(), replyRefreshTimers: new Map(), replyRefreshUntil: new Map(), picks: new Map(), capabilityFetchVersion: new Map(), capabilityRefreshPending: new Set(), capabilityRefreshNotice: new Map(), repliesEnabled: false };
-  const autopilotUi = { settings: null, sessions: new Map(), loading: new Set(), decisions: [], metrics: null };
+  const autopilotUi = { settings: null, sessions: new Map(), loading: new Set(), decisions: [], metrics: null, drafts: new Map() };
   const draftRecovery = { enabled: false, error: '', entries: new Map(), recovered: new Set(), expired: new Set(), timer: null };
   const draftStorageKey = 'dash.reply-drafts.v1', draftLifetime = 30 * 60_000;
   const authorizationPreviews = new Map();
@@ -52,7 +52,12 @@
       return JSON.stringify(parsed) === toolInput ? JSON.stringify(parsed, null, 2) : String(toolInput);
     } catch { return String(toolInput ?? ''); }
   };
-  const postJson = (url, body = {}) => fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  // No answer within timeoutMs (15 s by default) fails as a TimeoutError: the hub may still have accepted the request, so the message says the outcome is unknown. Pass null for a call that legitimately runs long.
+  const postJson = (url, body = {}, timeoutMs = 15_000) => fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) })
+    .catch(error => {
+      if (error?.name !== 'TimeoutError') throw error;
+      throw Object.assign(new Error('The hub did not answer in time. The change may have been applied; check before trying again.'), { name: 'TimeoutError' });
+    });
 
   // One-pixel grid tracks pack natural-height cards without changing DOM/tab order.
   // Read the whole batch before writing spans; observing border boxes also catches
@@ -127,7 +132,8 @@
       if (!response.ok) throw new Error('Autopilot goal unavailable');
       autopilotUi.sessions.set(key,await response.json());
     } catch { autopilotUi.sessions.set(key,{unavailable:true,featureEnabled:false,goal:null,goals:[],decisions:[]}); }
-    finally { autopilotUi.loading.delete(key); renderSessions(); }
+    // Patch only this session's card: renderSessions rebuilt every card once per goal that settled, so a load of N goals cost N² card renders.
+    finally { autopilotUi.loading.delete(key); const session = state.sessions.find(item => responseKey(item) === key); if (session) patchSessionCard(session, session); }
   }
   function autopilotGoalControls(session,key) {
     const section = el('details','session-autopilot');
@@ -151,18 +157,24 @@
       section.append(el('p','muted','DASH_AUTOPILOT and DASH_REPLIES must be enabled on the hub.')); return section;
     }
     const editor = el('div','autopilot-goal-editor');
+    // Typed but unsaved values live in autopilotUi.drafts, so a re-render (an SSE session event rebuilds this section) keeps them.
+    // A draft belongs to the goal it was typed for: once that goal changes or ends, its unsaved text is dropped, not shown.
+    let draft = autopilotUi.drafts.get(key) ?? {};
+    if (draft.goalId !== undefined && (draft.goalId !== (goal?.id ?? null) || ['done', 'stopped'].includes(goal?.status))) { autopilotUi.drafts.delete(key); draft = {}; }
+    const kept = (name, saved) => name in draft ? draft[name] : saved;
+    const remember = (name, control) => control.addEventListener('input', () => autopilotUi.drafts.set(key, { goalId: goal?.id ?? null, ...autopilotUi.drafts.get(key), [name]: control.value }));
     const goalLabel = el('label','','Goal (owner-authored)');
     const goalText = el('textarea','autopilot-goal-text'); goalText.rows = 2; goalText.maxLength = 500;
-    goalText.value = goal?.goalText ?? ''; goalLabel.append(goalText);
+    goalText.value = kept('goalText', goal?.goalText ?? ''); goalText.dataset.replyFocus = 'autopilot-goal-text'; remember('goalText', goalText); goalLabel.append(goalText);
     const stopLabel = el('label','','Stop condition');
-    const stop = el('input','autopilot-stop-condition'); stop.maxLength = 500; stop.value = goal?.stopCondition ?? 'the goal is met'; stopLabel.append(stop);
+    const stop = el('input','autopilot-stop-condition'); stop.maxLength = 500; stop.value = kept('stopCondition', goal?.stopCondition ?? 'the goal is met'); stop.dataset.replyFocus = 'autopilot-stop'; remember('stopCondition', stop); stopLabel.append(stop);
     const delayLabel = el('label','','Execution delay');
-    const delay = el('select','autopilot-goal-delay'); setSelectOptions(delay,goal ? goal.delayMin : autopilotUi.settings.delayMin); delayLabel.append(delay);
+    const delay = el('select','autopilot-goal-delay'); setSelectOptions(delay,kept('delayMin', goal ? goal.delayMin : autopilotUi.settings.delayMin)); delay.dataset.replyFocus = 'autopilot-delay'; remember('delayMin', delay); delayLabel.append(delay);
     const budgetLabel = el('label','','Turn budget');
-    const budget = el('input','autopilot-turn-budget'); budget.type='number'; budget.min='1'; budget.max='20'; budget.value=String(goal?.maxTurns ?? 20); budgetLabel.append(budget);
+    const budget = el('input','autopilot-turn-budget'); budget.type='number'; budget.min='1'; budget.max='20'; budget.value=String(kept('maxTurns', goal?.maxTurns ?? 20)); budget.dataset.replyFocus = 'autopilot-budget'; remember('maxTurns', budget); budgetLabel.append(budget);
     const expiryLabel = el('label','','Expires after (hours)');
     const expiry = el('input','autopilot-expiry'); expiry.type='number'; expiry.min='1'; expiry.max='24';
-    expiry.value=String(goal ? Math.max(1,Math.ceil((goal.expiresAt-Date.now())/3_600_000)) : 8); expiryLabel.append(expiry);
+    expiry.value=String(kept('expiry', goal ? Math.max(1,Math.ceil((goal.expiresAt-Date.now())/3_600_000)) : 8)); expiry.dataset.replyFocus = 'autopilot-expiry'; remember('expiry', expiry); expiryLabel.append(expiry);
     editor.append(goalLabel,stopLabel,delayLabel,budgetLabel,expiryLabel);
     const replacingEscalated = goal?.status === 'escalated';
     const save = el('button','button button-primary',replacingEscalated ? 'Replace goal' : goal ? 'Save goal' : 'Start goal'); save.type='button';
@@ -196,6 +208,8 @@
     try {
       const response=await postJson(`/api/sessions/${encodeURIComponent(key)}/autopilot`,body), payload=await response.json();
       if (!response.ok) throw new Error(payload.error || 'Could not update goal');
+      // Saving or stopping the goal makes the typed text the saved state; pause and resume leave unsaved text alone.
+      if (['create','edit','stop'].includes(body.action)) autopilotUi.drafts.delete(key);
       autopilotUi.sessions.delete(key); await loadAutopilotSession(key); await refreshAutopilot();
     } catch (error) { window.alert(error.message || 'Could not update autopilot goal.'); }
   }
@@ -472,6 +486,16 @@
     if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
     if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
     return `${Math.floor(seconds / 86400)}d ago`;
+  }
+  // An age label remembers its timestamp (ms, as the hub sends it) so refreshAgeLabels can re-word it between events.
+  function ageLabel(tag, cls, ts) { const node = el(tag, cls, relative(ts)); if (ts) node.dataset.ts = String(ts); return node; }
+  function refreshAgeLabels() {
+    for (const node of document.querySelectorAll('[data-ts]')) {
+      const raw = node.dataset.ts, ts = Number.isFinite(Number(raw)) ? Number(raw) : raw, text = relative(ts);
+      // A title that repeats the label (the console age cell) moves with it; an absolute time title does not repeat the label, so it stays.
+      if (node.title === node.textContent && node.title !== text) node.title = text;
+      if (node.textContent !== text) node.textContent = text;
+    }
   }
   function nameOf(s) { return byId(s,'displayName','display_name') || byId(s,'title') || (byId(s,'cwd') || '').split('/').filter(Boolean).pop() || byId(s,'sessionId','session_id') || 'Session'; }
   function statusOf(s) { return byId(s,'status') || 'unknown'; }
@@ -849,7 +873,10 @@
       const response = await postJson(replyApiPath(key, '/cancel'), { id });
       if (!response.ok) { replyNotice(key, 'Could not cancel this reply.'); return; }
       await refreshReplyList(key);
-    } catch { replyNotice(key, 'Could not cancel this reply.'); }
+    } catch (error) {
+      // A timeout leaves the cancel and the reply both unknown, so the notice says so instead of reporting a failure.
+      replyNotice(key, error?.name === 'TimeoutError' ? 'The hub did not answer in time. The cancel may not have gone through, and the reply may have been sent; check the session before sending again.' : 'Could not cancel this reply.');
+    }
     finally {
       state.cancelPending.delete(token);
       const current = state.sessions.find(item => responseKey(item) === key);
@@ -1043,7 +1070,8 @@
         : { text, ...(answersTurn !== undefined ? { answersTurn } : {}),
           ...(answersQuestion !== undefined ? { answersQuestion } : {}) };
       const response = await postJson(replyApiPath(key, '/reply'), requestBody);
-      const payload = await response.json().catch(() => null);
+      // A body that never arrives is a timeout, not an empty answer: a 200 with no payload must not clear the draft.
+      const payload = await response.json().catch(error => { if (error?.name === 'TimeoutError') throw error; return null; });
       if (!response.ok) {
         if (response.status === 404 && payload?.error === 'not found') {
           state.repliesEnabled = false; stopAllReplyRefreshes(); renderSessions(); return;
@@ -1058,7 +1086,10 @@
       if (answersTurn === undefined && state.drafts.get(draftKey) === text) saveDraft(draftKey, '');
       if (answersTurn !== undefined) state.picks.delete(`${key}#${answersTurn}`);
       await refreshReplyList(key);
-    } catch { replyNotice(key, 'Could not send this reply.'); }
+    } catch (error) {
+      // A timeout may still have queued the reply, so it is never reported as a failure.
+      replyNotice(key, error?.name === 'TimeoutError' ? 'The hub did not answer in time. The reply may have been sent; check the session before sending again.' : 'Could not send this reply.');
+    }
     finally {
       state.replyPending.delete(key);
       const current = state.sessions.find(item => responseKey(item) === key);
@@ -1080,7 +1111,7 @@
     patchSessionCard(session, session);
     try {
       const response = await postJson(`/api/sessions/${encodeURIComponent(key)}/question`, { questionId, answers });
-      const payload = await response.json().catch(() => null);
+      const payload = await response.json().catch(error => { if (error?.name === 'TimeoutError') throw error; return null; });
       if (!response.ok) {
         if (response.status === 404 && payload?.error === 'not found') {
           state.repliesEnabled = false; stopAllReplyRefreshes(); renderSessions(); return;
@@ -1095,7 +1126,9 @@
       }
       questionPicks.delete(`${key}#${questionId}`);
       await loadSessions().catch(() => {});
-    } catch { replyNotice(key, 'Could not send this answer.'); }
+    } catch (error) {
+      replyNotice(key, error?.name === 'TimeoutError' ? 'The hub did not answer in time. The answer may have been sent; check the session before answering again.' : 'Could not send this answer.');
+    }
     finally {
       state.replyPending.delete(key);
       const current = state.sessions.find(item => responseKey(item) === key);
@@ -1141,7 +1174,9 @@
       replyNotice(key, action === 'allow' ? 'Approved once. If the terminal answered first, Claude ignores it.'
         : action === 'deny' ? 'Denied. If the terminal answered first, Claude ignores it.' : 'Left for the terminal.');
       await loadSessions().catch(() => {});
-    } catch { replyNotice(key, 'Could not send this decision.'); }
+    } catch (error) {
+      replyNotice(key, error?.name === 'TimeoutError' ? 'The hub did not answer in time. The decision may have been recorded; check the session before deciding again.' : 'Could not send this decision.');
+    }
     finally {
       state.replyPending.delete(key);
       const current = state.sessions.find(item => responseKey(item) === key);
@@ -1163,7 +1198,7 @@
     patchSessionCard(session, session);
     try {
       const response = await postJson(`/api/sessions/${encodeURIComponent(key)}/question/release`, { questionId });
-      const payload = await response.json().catch(() => null);
+      const payload = await response.json().catch(error => { if (error?.name === 'TimeoutError') throw error; return null; });
       if (!response.ok) {
         if (response.status === 409 && payload?.error === 'stale question') {
           await loadSessions().catch(() => {});
@@ -1173,7 +1208,9 @@
       }
       questionPicks.delete(`${key}#${questionId}`);
       await loadSessions().catch(() => {});
-    } catch { replyNotice(key, 'Could not release this question to the terminal.'); }
+    } catch (error) {
+      replyNotice(key, error?.name === 'TimeoutError' ? 'The hub did not answer in time. The question may already have been released; check the session before acting again.' : 'Could not release this question to the terminal.');
+    }
     finally {
       state.replyPending.delete(key);
       const current = state.sessions.find(item => responseKey(item) === key);
@@ -1516,7 +1553,7 @@
     const article = el('article', `response ${extraClass}`);
     article.dataset.responseId = String(byId(r, 'id'));
     const head = el('div', 'response-head');
-    head.append(el('span','response-time',relative(byId(r,'ts'))));
+    head.append(ageLabel('span','response-time',byId(r,'ts')));
     const prompt = byId(r,'prompt');
     if (prompt) head.append(el('span','response-prompt',prompt));
     article.append(head);
@@ -1611,7 +1648,7 @@
       chip.append(copyCwd);
       metaLeft.append(chip);
     }
-    meta.append(metaLeft, el('span','activity-time',relative(byId(s,'lastActivity','last_activity')))); card.append(meta);
+    meta.append(metaLeft, ageLabel('span','activity-time',byId(s,'lastActivity','last_activity'))); card.append(meta);
     card.append(renderIdentity(s, key));
     const usageDetails = renderUsageDetails(s, key); if (usageDetails) card.append(usageDetails);
     if (status === 'needs_input') {
@@ -2225,9 +2262,11 @@
             target.outcome = 'unknown';
             target.message = 'Acceptance unknown: the response did not confirm a receipt. The request may have queued; no retry was made. Check this session before submitting again.';
           }
-        } catch {
+        } catch (error) {
           target.outcome = 'unknown';
-          target.message = 'Acceptance unknown after a network failure. The request may have queued; no retry was made. Check this session before submitting again.';
+          target.message = error?.name === 'TimeoutError'
+            ? 'The hub did not answer in time. Acceptance unknown: the reply may have been sent. No retry was made. Check this session before submitting again.'
+            : 'Acceptance unknown after a network failure. The request may have queued; no retry was made. Check this session before submitting again.';
         }
       }
       selectiveSendState.submitted++; renderSelectiveSend();
@@ -2741,7 +2780,9 @@
     list.replaceChildren(...entries);
   }
   function updateConsolePinButtons() {
-    const key = consoleState.selectedKey, current = state.sessions.find(session => responseKey(session) === key);
+    // One key map per call: a find per row made every SSE session event cost rows × sessions.
+    const byKey = new Map(state.sessions.map(session => [responseKey(session), session]));
+    const key = consoleState.selectedKey, current = byKey.get(key);
     const selectedButton = $('#console-pin-selected');
     const selectedPinned = Boolean(key && consolePreferences.pins.includes(key));
     selectedButton.textContent = selectedPinned ? 'Unpin selected' : 'Pin selected';
@@ -2752,7 +2793,7 @@
     selectedButton.disabled = consolePreferences.writing || !key || consoleState.pinInventoryLoading && !selectedPinned && !current ||
       !selectedPinned && !current && consoleState.allSessions !== null && !consoleState.allSessions.has(key) && !consoleState.pinInventoryError;
     for (const row of $('#console-rows').querySelectorAll('[data-key]')) {
-      const rowKey = row.dataset.key, session = state.sessions.find(item => responseKey(item) === rowKey);
+      const rowKey = row.dataset.key, session = byKey.get(rowKey);
       const pinButton = row.querySelector('.console-row-pin');
       if (!pinButton) continue;
       const pinned = consolePreferences.pins.includes(rowKey);
@@ -2813,9 +2854,10 @@
       for (const s of members) {
         const key = responseKey(s), row = existing.get(key) || el('tr'), selected = key === consoleState.selectedKey;
         row.dataset.key = key; row.dataset.selected = String(selected); row.className = `status-${statusOf(s)}`;
+        const activity = byId(s, 'lastActivity', 'last_activity');
         const values = [['state', statusLabel(s)], ['project', byId(s, 'project') || 'Unassigned'], ['session', nameOf(s)],
           ['host', byId(s, 'host') || 'Unknown'], ['account', byId(s, 'accountAlias') || 'Unassigned'],
-          ['harness', harnessShortLabel(byId(s, 'harness'))], ['age', relative(byId(s, 'lastActivity', 'last_activity'))]];
+          ['harness', harnessShortLabel(byId(s, 'harness'))], ['age', relative(activity)]];
         for (const [column, value] of values) {
           let cell = row.querySelector(`[data-cell="${column}"]`);
           if (!cell) {
@@ -2840,7 +2882,10 @@
             const button = cell.firstElementChild, unread = Number(byId(s, 'unreadCount', 'unread_count') || 0);
             button.textContent = value; button.title = `${value} · ${identityText(s)}`; button.setAttribute('aria-pressed', String(selected));
             cell.lastElementChild.textContent = `${unread} unread`; cell.lastElementChild.hidden = !unread;
-          } else { cell.textContent = value; cell.title = value; }
+          } else {
+            cell.textContent = value; cell.title = value;
+            if (column === 'age') { if (activity) cell.dataset.ts = String(activity); else delete cell.dataset.ts; }
+          }
         }
         ordered.push(row);
       }
@@ -2924,6 +2969,8 @@
   function renderConsoleDetail(current, reading, pending, historical = false) {
     const root = $('#console-detail'), old = root.firstElementChild, pane = $('.console-pane');
     const focus = focusSnapshot(old), scrollTop = pane.scrollTop, pageScroll = window.scrollY;
+    // The editor size is kept for the reply composer only; the goal section's textarea can come first in the card.
+    const composerSelector = '.reply-controls textarea[data-reply-focus="input"]';
     const sameSession = !historical && old?.dataset.key === responseKey(current);
     const readingNode = sameSession && [...root.querySelectorAll('[data-response-id]')].find(node => {
       const rect = node.getBoundingClientRect(); return rect.bottom > Math.max(0, pane.getBoundingClientRect().top) && rect.top < window.innerHeight;
@@ -2933,15 +2980,19 @@
     const anchorTop = anchorSelector ? root.querySelector(anchorSelector)?.getBoundingClientRect().top : null;
     root.style.minHeight = sameSession && pending ? `${root.offsetHeight}px` : '';
     const oldScroll = new Map([...root.querySelectorAll('[data-response-id]')].map(node => [node.dataset.responseId, [node.scrollTop, node.scrollLeft]]));
-    const textarea = root.querySelector('textarea'), editorScroll = textarea?.scrollTop, editorHeight = textarea?.style.height;
+    const textarea = root.querySelector(composerSelector), editorScroll = textarea?.scrollTop, editorHeight = textarea?.style.height;
+    // The goal textarea keeps its own size and scroll, which a rebuild otherwise resets.
+    const goalSelector = 'textarea.autopilot-goal-text', goalField = root.querySelector(goalSelector), goalScroll = goalField?.scrollTop, goalHeight = goalField?.style.height;
     const replacement = renderCard(current, reading, historical);
     root.replaceChildren(...(historical ? [historicalResponseBanner(consoleState.historicalTarget, current), replacement] : [replacement]));
     for (const node of root.querySelectorAll('[data-response-id]')) {
       const position = oldScroll.get(node.dataset.responseId);
       if (position) { node.scrollTop = position[0]; node.scrollLeft = position[1]; }
     }
-    const editor = root.querySelector('textarea');
+    const editor = root.querySelector(composerSelector);
     if (editor) { if (editorHeight) editor.style.height = editorHeight; editor.scrollTop = editorScroll || 0; }
+    const goal = root.querySelector(goalSelector);
+    if (goal) { if (goalHeight) goal.style.height = goalHeight; goal.scrollTop = goalScroll || 0; }
     restoreCardFocus(focus, replacement); pane.scrollTop = scrollTop; window.scrollTo(0, pageScroll);
     const anchor = anchorSelector && root.querySelector(anchorSelector);
     if (anchor && anchorTop != null) {
@@ -3745,11 +3796,13 @@
       consoleState.allSessions = new Map(rows.map(session => [responseKey(session), session]));
       consoleState.pinInventoryError = '';
     }
+    // The previous list is keyed once; a find per row made a refresh of ~6000 sessions quadratic.
+    const previousByKey = new Map(state.sessions.map(x => [responseKey(x), x]));
     for (const s of rows) {
       recordCapabilityReceipt(s?.capabilities);
       const key=responseKey(s), prior=state.priorStatus.get(key), current=statusOf(s);
       if (prior && prior!=='needs_input' && current==='needs_input' && notificationPreference('needs')) notify(nameOf(s),'Needs your input');
-      const oldIds=new Set(responsesOf(state.sessions.find(x=>responseKey(x)===key)||{}).map(r=>String(byId(r,'id'))));
+      const oldIds=new Set(responsesOf(previousByKey.get(key)||{}).map(r=>String(byId(r,'id'))));
       if (state.priorStatus.has(key) && notificationPreference('response') && responsesOf(s).some(r=>!oldIds.has(String(byId(r,'id'))))) notify(nameOf(s),'New response');
       state.priorStatus.set(key,current);
     }
@@ -3767,14 +3820,29 @@
     return true;
   }
   async function markSeen(key) {
+    const markSeenFailed = 'Could not mark this session read. Try again.';
     stopPendingUnreadResume(key);
-    await postJson(`/api/sessions/${encodeURIComponent(key)}/seen`);
+    try {
+      const response = await postJson(`/api/sessions/${encodeURIComponent(key)}/seen`);
+      if (!response.ok) throw new Error(`mark-seen ${response.status}`);
+      // Clear only this action's own failure notice; a reply or approval notice for the session stays.
+      if (state.replyNotices.get(key) === markSeenFailed) state.replyNotices.delete(key);
+    } catch {
+      replyNotice(key, markSeenFailed);
+    }
     await loadSessions();
     if (consoleState.selectedKey === key) fetchReadPosition(key, consoleState.selectionVersion);
   }
   async function markAll() {
     if (consoleState.selectedKey) stopPendingUnreadResume(consoleState.selectedKey);
-    await postJson('/api/seen-all');
+    const status = $('#mark-all-status');
+    try {
+      const response = await postJson('/api/seen-all');
+      if (!response.ok) throw new Error(`seen-all ${response.status}`);
+      status.hidden = true; status.textContent = '';
+    } catch {
+      status.textContent = 'Could not mark all read. Try again.'; status.hidden = false;
+    }
     await loadSessions();
     if (consoleState.selectedKey) fetchReadPosition(consoleState.selectedKey, consoleState.selectionVersion);
   }
@@ -3784,6 +3852,17 @@
     { list: $('#console-timeline'), empty: $('#console-timeline-empty'), more: $('#console-timeline-more') },
     { list: $('#console-pane-timeline-list'), empty: $('#console-pane-timeline-empty'), more: $('#console-pane-timeline-more') },
   ].filter(target => target.list && target.empty && target.more);
+  // Rows past the cap leave memory and every list. The cursor moves to the new last row, so Load more fetches them again.
+  const TIMELINE_LIMIT = 500;
+  function trimTimeline() {
+    if (state.timeline.length <= TIMELINE_LIMIT) return;
+    const kept = state.timeline.slice(0, TIMELINE_LIMIT), keptIds = new Set(kept.map(row => String(byId(row, 'id') ?? '')));
+    const dropped = new Set(state.timeline.slice(TIMELINE_LIMIT).map(row => String(byId(row, 'id') ?? '')).filter(id => !keptIds.has(id)));
+    state.timeline = kept;
+    for (const { list } of timelineTargets()) for (const item of [...list.children]) if (dropped.has(item.dataset.responseId)) item.remove();
+    state.before = String(byId(kept[kept.length - 1], 'ts'));
+    state.timelineDone = false;
+  }
   function updateTimelineSummary() {
     const summary = $('#console-timeline-summary-help');
     if (!summary) return;
@@ -3836,7 +3915,7 @@
     const parts = [row.project || '', row.host || '', row.accountAlias || 'Unassigned account', harnessShortLabel(row.harness)].filter(Boolean);
     meta.textContent = `${parts.join(' · ')} · `;
     const ts = Number(byId(row, 'ts')), date = new Date(ts);
-    const time = el('time', 'timeline-time', relative(ts));
+    const time = ageLabel('time', 'timeline-time', ts);
     if (Number.isFinite(date.getTime())) {
       time.dateTime = date.toISOString();
       time.title = date.toLocaleString();
@@ -3858,6 +3937,7 @@
     if (!fresh.length) return;
     const rows=fresh.map(r=>({...r, sessionKey:responseKey(dto), host:byId(dto,'host'), harness:byId(dto,'harness'), accountAlias:byId(dto,'accountAlias'), displayName:nameOf(dto), title:byId(dto,'title'), cwd:byId(dto,'cwd'), project:byId(dto,'project')})).sort((a,b)=>Number(byId(b,'ts'))-Number(byId(a,'ts')));
     state.timeline.unshift(...rows);
+    trimTimeline();
     const oldY=window.scrollY;
     for (const { list, empty, more } of timelineTargets()) {
       list.prepend(...rows.map(timelineItem));
@@ -3881,6 +3961,7 @@
         state.timeline=[...rows,...previous.filter(r=>!fetchedIds.has(String(byId(r,'id'))))].sort((a,b)=>Number(byId(b,'ts'))-Number(byId(a,'ts')));
         state.before=state.timeline.length?String(byId(state.timeline[state.timeline.length-1],'ts')):state.before;
         state.timelineDone=previousDone||rows.length<100;
+        trimTimeline();
       } else {
         if(!append) state.timeline=[];
         state.timeline.push(...rows); state.before=rows.length?String(byId(rows[rows.length-1],'ts')):state.before; state.timelineDone=rows.length<100;
@@ -4026,7 +4107,7 @@
   });
   $('#autopilot-brief').addEventListener('click', async () => {
     const output=$('#autopilot-brief-result'); output.textContent='Preparing a read-only brief…';
-    try { const response=await postJson('/api/autopilot/brief',{}), payload=await response.json(); if(!response.ok)throw new Error(payload.error || 'Brief unavailable.');
+    try { const response=await postJson('/api/autopilot/brief',{}, null), payload=await response.json(); if(!response.ok)throw new Error(payload.error || 'Brief unavailable.');
       output.textContent=[payload.overall,...(payload.items??[]).map(item=>`${item.key}: ${item.summary}${item.blocker?` · Blocker: ${item.blocker}`:''} · Next: ${item.suggested_next}`)].join('\n\n');
     } catch(error){output.textContent=error.message;}
   });
@@ -4035,9 +4116,24 @@
     catch(error){window.alert(error.message);}
   });
 
+  // Every stream open and error moves the epoch on, so a resync started by an earlier stream stops and cannot set the indicator.
+  let streamEpoch = 0;
+  // Live shows only once the session list reloads after a (re)connect. A failed reload says the data may be stale and
+  // retries after 1, 2, 4 … seconds, capped at 30.
+  function resyncSessions(epoch, attempt = 0) {
+    if (epoch !== streamEpoch) return;
+    setConnection('Resyncing', false);
+    refreshReplyAvailability().catch(() => {}).then(() => loadSessions()).then(() => {
+      if (epoch === streamEpoch) setConnection('Live', true);
+    }, () => {
+      if (epoch !== streamEpoch) return;
+      setConnection('Data may be stale · retrying', false);
+      setTimeout(() => resyncSessions(epoch, attempt + 1), Math.min(30_000, 1_000 * 2 ** attempt));
+    }).then(() => { if (consoleState.selectedKey) fetchReadPosition(consoleState.selectedKey, consoleState.selectionVersion); });
+  }
   function connect() {
     state.source?.close(); const source=new EventSource('/api/stream'); state.source=source;
-    source.onopen=()=>{ setConnection('Live',true); loadConsolePreferencesRemote(); scheduleSourcesRefresh(); refreshReplyAvailability().catch(()=>{}).then(()=>loadSessions().catch(()=>{})).then(()=>{ if(consoleState.selectedKey) fetchReadPosition(consoleState.selectedKey,consoleState.selectionVersion); }); refreshTelegram().catch(()=>{}); refreshAutopilot().catch(()=>{}); refreshIdeas(true); loadTimeline(false,true).catch(()=>{}); }; source.onerror=()=>setConnection('Reconnecting',false);
+    source.onopen=()=>{ resyncSessions(++streamEpoch); loadConsolePreferencesRemote(); scheduleSourcesRefresh(); refreshTelegram().catch(()=>{}); refreshAutopilot().catch(()=>{}); refreshIdeas(true); loadTimeline(false,true).catch(()=>{}); }; source.onerror=()=>{ streamEpoch++; setConnection('Reconnecting',false); };
     source.addEventListener('console-preferences', event => {
       try {
         if (acceptConsolePreferences(JSON.parse(event.data), 'remote')) updateConsolePinButtons();
@@ -4333,6 +4429,7 @@
   if (consoleState.selectedKey) { $('#headless-filter').checked = true; $('#ended-filter').checked = true; }
   loadDraftRecovery();
   window.setInterval(expireDraftRecovery, 1000);
+  window.setInterval(refreshAgeLabels, 30000);
   window.addEventListener('pagehide', () => { if (draftRecovery.timer !== null) persistDraftRecovery(); });
   window.addEventListener('pageshow', expireDraftRecovery);
   document.addEventListener('visibilitychange', () => {

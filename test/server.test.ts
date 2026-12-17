@@ -949,6 +949,34 @@ test("identical liveness polls publish one changed session DTO", async () => {
   } finally { await events.close(); controller.abort(); }
 });
 
+test("a renamed Claude session is published again after identical polls", async () => {
+  app.close();
+  const sessionId = "synthetic-renamed";
+  const host = localHost();
+  let name = "Synthetic";
+  app = createDashServer({port:0,dataPath:":memory:",backfill:false,liveness:false,
+    pollClaude:async () => [{host,harness:"claude",sessionId,pid:12345,name,detail:"busy"}],
+    pollOmp:async () => null});
+  base = `http://127.0.0.1:${app.server.port}`;
+  await fetch(`${base}/ingest/claude`, {method:"POST",headers:{...headers,"X-Dash-Host":host},body:JSON.stringify({hook_event_name:"Stop",session_id:sessionId,last_assistant_message:"synthetic response"})});
+  const controller = new AbortController();
+  const stream = await fetch(`${base}/api/stream`,{signal:controller.signal});
+  const events = new SseReader(stream.body!.getReader());
+  try {
+    await events.nextFrame();
+    await app.runLiveness();
+    expect(await events.nextEvent("session")).toMatchObject({ sessionId });
+    await app.runLiveness();
+    // One pending read serves both checks: a second read would miss the rename frame.
+    const next = events.nextEvent("session");
+    const second = await Promise.race([next.then(() => "event"), new Promise<string>(resolve => setTimeout(() => resolve("quiet"), 250))]);
+    expect(second).toBe("quiet");
+    name = "Renamed";
+    await app.runLiveness();
+    expect(JSON.stringify(await next)).toContain("Renamed");
+  } finally { await events.close(); controller.abort(); }
+});
+
 test("page responses send the strict content security policy", async () => {
   await ingest(payload("Stop", { last_assistant_message: '<img src=x onerror=alert(1)><script>alert(1)</script> ![x](https://invalid.example/image)' }));
   const response = await fetch(base);

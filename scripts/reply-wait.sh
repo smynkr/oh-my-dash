@@ -25,9 +25,13 @@ text_tmp="${tmp}.text"
 trap 'rm -f "$tmp" "$text_tmp"' 0
 trap 'exit 0' HUP INT TERM
 fails=0
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 0
+# Autopilot replies are offered only to a waiter that can seed the fence cache beside this script.
+fence=
+if [ -f "$script_dir/autopilot_fence_cache.py" ]; then fence='&fence=1'; fi
 
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  code=$(curl -s -m 60 -o "$tmp" -w '%{http_code}' -H "X-Dash-Host: $host" "$base/reply/wait/claude?session=$sid&waiter=$waiter&started=$started&wait=50")
+  code=$(curl -s -m 60 -o "$tmp" -w '%{http_code}' -H "X-Dash-Host: $host" "$base/reply/wait/claude?session=$sid&waiter=$waiter&started=$started&wait=50$fence")
   case "$code" in
     200)
       kind=$("$python3" -c 'import json,sys; value=json.load(sys.stdin).get("kind",""); isinstance(value,str) or sys.exit(1); sys.stdout.write(value)' < "$tmp" 2>/dev/null) || kind=
@@ -36,7 +40,6 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
         [ "$source" = autopilot ] || exit 0
         autopilot=$("$python3" -c 'import json,sys; json.dump(json.load(sys.stdin).get("autopilot"),sys.stdout,separators=(",",":"))' < "$tmp" 2>/dev/null) || exit 0
         "$python3" -c 'import json,sys; value=json.load(sys.stdin).get("text"); isinstance(value,str) or sys.exit(1); sys.stdout.write(value)' < "$tmp" > "$text_tmp" 2>/dev/null || exit 0
-        script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 0
         printf '%s' "$autopilot" | "$python3" "$script_dir/autopilot_fence_cache.py" --seed "$host" "$sid" 2>/dev/null || {
           printf '%s\n' 'dash autopilot fence cache unavailable; reply withheld' >&2
           exit 0
@@ -50,7 +53,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     204)
       fails=0
       ;;
-    400|403|404|409|410)
+    409|410)
+      exit 0
+      ;;
+    400|403|404)
+      printf 'dash reply wait %s (host %s); waiter stopped\n' "$code" "$host" >&2
       exit 0
       ;;
     *)

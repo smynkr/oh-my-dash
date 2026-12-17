@@ -218,7 +218,9 @@ function install(pi: Pi): void {
 
   function setInactiveFence(sid: string): void {
     fenceBySession.set(sid, { active: false, goalId: null, expiresAt: null, deadline: 0 });
-    clearFenceCache(host, sid);
+    // The hub said no goal is active, so a cache that cannot be deleted must not block tool calls.
+    try { clearFenceCache(host, sid); }
+    catch { reportReplyCode("omp_fence_clear_failed"); }
   }
 
   function conservativeFence(sid: string): void {

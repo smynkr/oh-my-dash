@@ -30,6 +30,7 @@ type FixtureConfig = {
   exitMethods?: string[];
   crashFirstLaunch?: boolean;
   crashDelayMs?: number;
+  crashEveryLaunch?: boolean;
   failAfterInitialSync?: string[];
   endlessArchivedPages?: boolean;
 };
@@ -104,7 +105,7 @@ lines.on("line", line => {
     case "initialize":
       result = { userAgent: profile.version ?? "codex-cli/0.160.0" };
       respond({ id, result });
-      if (config.crashFirstLaunch && launchCount === 1) {
+      if ((config.crashFirstLaunch && launchCount === 1) || config.crashEveryLaunch) {
         // This timer runs in a real child process; parent-side fake timers cannot trigger the crash.
         setTimeout(() => process.exit(73), config.crashDelayMs ?? 150);
       }

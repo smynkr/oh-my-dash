@@ -435,6 +435,7 @@ exit $LASTEXITCODE
     Assert-True ($firstWaiter -match '^[a-f0-9]{32}$' -and $secondWaiter -match '^[a-f0-9]{32}$') 'waiter ids are unique 128-bit values'
     Assert-True ($firstWaiter -cne $secondWaiter) 'each stopped turn receives a fresh waiter id'
     Assert-Equal 'synthetic-reply-session' (Get-WindowsClaudeQueryValue $firstQuery.Query 'session') 'waiter binds the requested session'
+    Assert-Equal '1' (Get-WindowsClaudeQueryValue $firstQuery.Query 'fence') 'waiter declares it can seed the fence cache'
     Assert-Equal $fixture.HostLabel $waitRequests[0].Headers.PSObject.Properties['X-Dash-Host'].Value 'reply waiter binds configured host identity'
     $requestsBeforeInvalidInput = $waitRequests.Count
     $invalidWait = Invoke-WindowsClaudeScript -ScriptPath $waiterPath -Stdin '{}' -TimeoutSeconds 10

@@ -135,7 +135,8 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
     const dto = db.getSession(key);
     if (!dto || dto.status === "ended") return;
     while (waiter.pending) {
-      const includeAutopilot = waiter.harness === "claude" || (waiter.harness === "omp" || waiter.harness === "agy") && waiter.commitCapable;
+      // For claude, commitCapable means the waiter can seed the fence cache; it is not used for claude's lease.
+      const includeAutopilot = (waiter.harness === "claude" || waiter.harness === "omp" || waiter.harness === "agy") && waiter.commitCapable;
       const reply = db.nextQueuedReply(key, includeAutopilot);
       if (!reply) return;
       let delivery: AutopilotDelivery | null = null;
@@ -641,7 +642,8 @@ export function createReplies({ db, enabled = true, codexEnabled = false, now = 
     cancelQuestion(id: string,key: string,toolUseId: string) {
       return !!cancelQuestion(id,key,toolUseId,"hook_cancelled");
     },
-    waitClaude: (key: string, waiterId: string, started: number, waitMs: number, signal?: AbortSignal) => wait("claude", key, waiterId, started, waitMs, signal),
+    waitClaude: (key: string, waiterId: string, started: number, waitMs: number, signal?: AbortSignal, fenceCapable = false) =>
+      wait("claude", key, waiterId, started, waitMs, signal, fenceCapable),
     waitOmp: (key: string, waiterId: string, started: number, waitMs: number, signal?: AbortSignal, commitCapable = false, peer = "loopback") =>
       wait("omp", key, waiterId, started, waitMs, signal, commitCapable, peer),
     waitCodex: (key: string, waiterId: string, started: number, waitMs: number, signal?: AbortSignal, peer = "loopback") =>
