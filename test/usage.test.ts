@@ -362,6 +362,22 @@ test("totals saturate at 2^53 and stay integers", async () => {
   expect(types).toEqual({ a: "integer", b: "integer" });
 });
 
+test("a session's usage sums its models and saturates at 2^53", () => {
+  app.db.applyEvent({ host: localHost(), harness: "claude", sessionId: "sess-test-sum", kind: "session_start", ts: clock, interactive: true });
+  const insert = app.db["sqlite"].query(`INSERT INTO session_usage (session_key,model,requests,input_tokens,output_tokens,cache_read_tokens,
+    cache_creation_tokens,cost_micros,first_at,last_at) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+  const key = localKey("sess-test-sum"), max = 2 ** 53;
+  insert.run(key, "claude-test-model-a", 2, max, 3, 2 ** 52, 5, max, clock, clock);
+  insert.run(key, "claude-test-model-b", 4, max, 4, 2 ** 52, 6, 1, clock, clock + 1);
+  insert.run(key, "claude-test-model-c", 1, 1, 0, 0, 0, max, clock, clock);
+  const usage = app.db.getSession(key)!.usage!;
+  // Below the limit the sum is exact; at or past it the sum is the limit, never an inexact larger number.
+  expect(usage).toMatchObject({ requests: 7, outputTokens: 7, cacheCreationTokens: 11, cacheReadTokens: max,
+    inputTokens: max, costMicros: max, lastAt: clock + 1 });
+  expect(usage.models.map(model => [model.model, model.inputTokens, model.costMicros])).toEqual([
+    ["claude-test-model-a", max, max], ["claude-test-model-c", 1, max], ["claude-test-model-b", max, 1]]);
+});
+
 test("13: the key bound deletes the oldest keys but never one younger than a minute", async () => {
   const sqlite = app.db["sqlite"];
   const insert = sqlite.query("INSERT INTO usage_seen (session_key,dedupe_key,seen_at) VALUES (?,?,?)");
