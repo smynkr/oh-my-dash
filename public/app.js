@@ -4123,13 +4123,17 @@
   function resyncSessions(epoch, attempt = 0) {
     if (epoch !== streamEpoch) return;
     setConnection('Resyncing', false);
+    // The unread position is reloaded once, after the list loads for the current stream; a failed or superseded
+    // attempt leaves it to the retry or to the newer stream.
     refreshReplyAvailability().catch(() => {}).then(() => loadSessions()).then(() => {
-      if (epoch === streamEpoch) setConnection('Live', true);
+      if (epoch !== streamEpoch) return;
+      setConnection('Live', true);
+      if (consoleState.selectedKey) fetchReadPosition(consoleState.selectedKey, consoleState.selectionVersion);
     }, () => {
       if (epoch !== streamEpoch) return;
       setConnection('Data may be stale · retrying', false);
       setTimeout(() => resyncSessions(epoch, attempt + 1), Math.min(30_000, 1_000 * 2 ** attempt));
-    }).then(() => { if (consoleState.selectedKey) fetchReadPosition(consoleState.selectedKey, consoleState.selectionVersion); });
+    });
   }
   function connect() {
     state.source?.close(); const source=new EventSource('/api/stream'); state.source=source;
