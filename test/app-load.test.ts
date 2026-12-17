@@ -110,7 +110,7 @@ test("dashboard starts a replacement goal instead of editing an escalated goal",
   };
   const calls: Array<{ key: string; body: Record<string, unknown> }> = [];
   const el = (tag: string, className = "", text = ""): FakeNode => ({
-    tag, className, text, children: [], listeners: {},
+    tag, className, text, children: [], listeners: {}, dataset: {},
     append(...children) { this.children.push(...children); },
     addEventListener(name, listener) { this.listeners[name] = listener; },
   });
@@ -120,7 +120,7 @@ test("dashboard starts a replacement goal instead of editing an escalated goal",
     delayMin: 0, maxTurns: 20, turnsUsed: 2, expiresAt: Date.now() + 3_600_000,
   };
   type RenderControls = (
-    autopilotUi: { settings: { flagEnabled: boolean; delayMin: number }; sessions: Map<string, { goal: typeof goal; featureEnabled: boolean; decisions: unknown[] }> },
+    autopilotUi: { settings: { flagEnabled: boolean; delayMin: number }; sessions: Map<string, { goal: typeof goal; featureEnabled: boolean; decisions: unknown[] }>; drafts: Map<string, Record<string, unknown>> },
     state: { expanded: Set<string> }, makeElement: typeof el, setSelectOptions: (select: FakeNode, value: unknown) => void,
     postSessionAutopilot: (key: string, body: Record<string, unknown>) => Promise<void>,
     refreshAutopilot: () => Promise<void>, loadAutopilotSession: (key: string) => Promise<void>,
@@ -130,7 +130,7 @@ test("dashboard starts a replacement goal instead of editing an escalated goal",
     "refreshAutopilot", "loadAutopilotSession", "autopilotDelayValue",
     `${script.slice(start, end)} return autopilotGoalControls;`) as RenderControls;
   const controls = render(
-    { settings: { flagEnabled: true, delayMin: 0 }, sessions: new Map([[sessionKey, { goal, featureEnabled: true, decisions: [] }]]) },
+    { settings: { flagEnabled: true, delayMin: 0 }, sessions: new Map([[sessionKey, { goal, featureEnabled: true, decisions: [] }]]), drafts: new Map() },
     { expanded: new Set() }, el,
     (select, value) => { select.value = String(value); },
     (key, body) => { calls.push({ key, body }); return Promise.resolve(); },

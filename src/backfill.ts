@@ -1,7 +1,8 @@
 import { hostname, homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readdir, stat } from "node:fs/promises";
-import { openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
+import { openSync, fstatSync, readSync, closeSync, statSync, existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { Database } from "bun:sqlite";
 import { describePrompt, resolveWorkspacePath, stripAgyPromptEnvelope } from "./normalize.ts";
 
@@ -51,7 +52,7 @@ function parseLines(path: string, isOmp: boolean, maxBytes: number): BackfillSes
   try { lines = tailLines(path, maxBytes); } catch { return null; }
   const entries: Record<string, any>[] = [];
   for (const line of lines) { try { const e = object(JSON.parse(line)); if (e) entries.push(e); } catch { /* partial or malformed tail line */ } }
-  if (!entries.length) return null;
+  if (!entries.length) return fileSize > maxBytes && maxBytes < MAX_TAIL ? parseLines(path, isOmp, MAX_TAIL) : null;
   const messages = entries.filter(e => isOmp ? e.type === "message" && ["user", "assistant"].includes(e.message?.role) : ["user", "assistant"].includes(e.type));
   const textOf = (entry: Record<string, any>): string => {
     const msg = isOmp ? entry.message : entry.message;
@@ -116,6 +117,26 @@ export async function findClaudeTranscript(sessionId: string): Promise<BackfillS
   return null;
 }
 
+function withDatabase<T>(db: Database, read: (db: Database) => T): T {
+  try { return read(db); } finally { try { db.close(); } catch { /* ignore */ } }
+}
+/**
+ * Runs a read against an agy conversation_summaries.db. Antigravity keeps it in WAL mode, and once its last
+ * connection closes the -wal and -shm files are gone. A read-only connection cannot create the -wal, so every
+ * read then fails with SQLITE_CANTOPEN. With no -shm and no WAL frames the main file holds every committed row,
+ * so the read is retried on an immutable connection. A -wal that holds frames is never skipped: the original
+ * error is rethrown, because an immutable read ignores those frames and would return stale rows. An immutable
+ * read takes no locks, so a writer that opens the file during it goes unseen; the next read picks up its changes.
+ */
+export function readAgySummaryDb<T>(dbPath: string, read: (db: Database) => T): T {
+  try {
+    return withDatabase(new Database(dbPath, { readonly: true }), read);
+  } catch (error) {
+    const walBytes = statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+    if ((error as { code?: unknown } | null)?.code !== "SQLITE_CANTOPEN" || existsSync(`${dbPath}-shm`) || walBytes > 0) throw error;
+  }
+  return withDatabase(new Database(`${pathToFileURL(dbPath).href}?immutable=1`, { readonly: true }), read);
+}
 export function defaultAgyRoots(home = homedir(), env = process.env): string[] {
   const configured = env.DASH_AGY_HOME?.trim();
   if (configured) return configured.split(":").map(s => s.trim()).filter(Boolean);
@@ -146,7 +167,7 @@ function parseAgyLines(
   try { lines = tailLines(path, maxBytes); } catch { return null; }
   const entries: Record<string, any>[] = [];
   for (const line of lines) { try { const e = object(JSON.parse(line)); if (e) entries.push(e); } catch { /* partial or malformed line */ } }
-  if (!entries.length) return null;
+  if (!entries.length) return fileSize > maxBytes && maxBytes < MAX_TAIL ? parseAgyLines(path, MAX_TAIL, meta) : null;
   const neededFull = new Set<number>();
   for (const e of entries) {
     if ((e.type === "USER_INPUT" || e.type === "PLANNER_RESPONSE") && Number.isInteger(e.step_index) &&
@@ -217,24 +238,22 @@ export async function findAgyTranscript(sessionId: string, agyRoots = defaultAgy
     try { if (!(await stat(transcriptPath)).isFile()) continue; } catch { continue; }
     let cwd: string | undefined, title: string | undefined;
     const dbPath = join(root, "conversation_summaries.db");
-    let db: Database | undefined;
     try {
       if (statSync(dbPath).isFile()) {
-        db = new Database(dbPath, { readonly: true });
-        const row = db.query("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?").get(sessionId) as Record<string, any> | null;
+        const row = readAgySummaryDb(dbPath, db =>
+          db.query("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?").get(sessionId) as Record<string, any> | null);
         if (row) {
           cwd = resolveWorkspacePath(row.workspace_uris);
           title = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
         }
       }
     } catch { /* optional metadata */ }
-    finally { try { db?.close(); } catch { /* ignore */ } }
     const parsed = parseAgyTranscript(transcriptPath, { sessionId, cwd, title });
     if (parsed) return parsed;
   }
   return null;
 }
-export async function scanAgyBackfill(cutoff: number, agyRoots = defaultAgyRoots()): Promise<BackfillSession[]> {
+export async function scanAgyBackfill(cutoff: number, agyRoots = defaultAgyRoots(), onError?: (error: unknown) => void): Promise<BackfillSession[]> {
   const byId = new Map<string, { mtime: number; session: BackfillSession }>();
   for (const root of agyRoots) {
     const seenInRoot = new Set<string>();
@@ -243,14 +262,15 @@ export async function scanAgyBackfill(cutoff: number, agyRoots = defaultAgyRoots
     try { hasDb = statSync(dbPath).isFile(); } catch { hasDb = false; }
     if (hasDb) {
       let rows: Array<Record<string, any>> = [];
-      let db: Database | undefined;
       try {
-        db = new Database(dbPath, { readonly: true });
-        rows = db.query(
+        rows = readAgySummaryDb(dbPath, db => db.query(
           "SELECT conversation_id, title, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id, killed FROM conversation_summaries WHERE killed = 0 AND nesting_depth = 0"
-        ).all() as Array<Record<string, any>>;
-      } catch { rows = []; }
-      finally { try { db?.close(); } catch { /* ignore */ } }
+        ).all() as Array<Record<string, any>>);
+      } catch (error) {
+        // An unreadable summary DB cannot tell root conversations from children or killed ones: unknown, so report it and import nothing from this root.
+        rows = [];
+        onError?.(error);
+      }
       for (const row of rows) {
         const id = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
         if (!SAFE_AGY_ID.test(id) || (typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim())) continue;
@@ -299,7 +319,7 @@ async function filesUnder(dir: string, predicate: (p: string) => boolean): Promi
   }
   await walk(dir); return out;
 }
-export async function scanBackfill(hours = Number(process.env.DASH_BACKFILL_HOURS ?? 12), options: { roots?: { path: string; omp: boolean; sessionsDepth?: boolean }[]; agyRoots?: string[]; now?: number } = {}): Promise<BackfillSession[]> {
+export async function scanBackfill(hours = Number(process.env.DASH_BACKFILL_HOURS ?? 12), options: { roots?: { path: string; omp: boolean; sessionsDepth?: boolean }[]; agyRoots?: string[]; now?: number; onAgyError?: (error: unknown) => void } = {}): Promise<BackfillSession[]> {
   const cutoff = (options.now ?? Date.now()) - Math.max(0, hours) * 3600_000;
   const roots = options.roots ?? [
     { path: join(homedir(), ".claude/projects"), omp: false },
@@ -317,6 +337,6 @@ export async function scanBackfill(hours = Number(process.env.DASH_BACKFILL_HOUR
     if (parsed) results.push(parsed);
   }
   const agyRoots = options.agyRoots ?? (options.roots ? [] : defaultAgyRoots());
-  if (agyRoots.length) results.push(...await scanAgyBackfill(cutoff, agyRoots));
+  if (agyRoots.length) results.push(...await scanAgyBackfill(cutoff, agyRoots, options.onAgyError));
   return results;
 }

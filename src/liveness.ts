@@ -4,8 +4,7 @@ import { hostname, homedir } from "node:os";
 import { join } from "node:path";
 import { readdir, readFile } from "node:fs/promises";
 import { statSync } from "node:fs";
-import { Database } from "bun:sqlite";
-import { defaultAgyRoots } from "./backfill.ts";
+import { defaultAgyRoots, readAgySummaryDb } from "./backfill.ts";
 import { resolveWorkspacePath } from "./normalize.ts";
 
 export interface LivenessRecord {
@@ -33,11 +32,17 @@ async function resolveClaude(): Promise<string> {
 export async function pollClaudeAgents(): Promise<LivenessRecord[]> {
   const bin = await resolveClaude();
   const { stdout } = await execFileAsync(bin, ["agents", "--json"], { timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
-  return parseClaudeAgents(JSON.parse(stdout), host);
+  return parseClaudeAgents(parseClaudeAgentsOutput(stdout), host);
+}
+// Codes separate the failure causes in /healthz and the log; the message never carries the probe's output.
+export function parseClaudeAgentsOutput(stdout: string): unknown {
+  try { return JSON.parse(stdout); }
+  catch { throw Object.assign(new Error("Claude agents output is not JSON"), { code: "ENOTJSON" }); }
 }
 export function parseClaudeAgents(parsed: unknown, host: string): LivenessRecord[] {
   const agents = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as { agents?: unknown }).agents : undefined;
-  if (!Array.isArray(parsed) && !Array.isArray(agents)) throw new Error("Invalid Claude agents response");
+  if (!Array.isArray(parsed) && !Array.isArray(agents))
+    throw Object.assign(new Error("Invalid Claude agents response"), { code: "EBADSHAPE" });
   const records = Array.isArray(parsed) ? parsed : agents as unknown[];
   return records.flatMap((r: any) => typeof r?.sessionId === "string" ? [{
     host, harness: "claude" as const, sessionId: r.sessionId,
@@ -130,7 +135,7 @@ const AGY_FLOCK_SCRIPT = [
   "print(json.dumps(out))",
 ].join("\n");
 
-export async function pollAgySessions(options: { roots?: string[]; host?: string; pythonBin?: string } = {}): Promise<LivenessRecord[] | null> {
+export async function pollAgySessions(options: { roots?: string[]; host?: string; pythonBin?: string; onError?: (error: unknown) => void } = {}): Promise<LivenessRecord[] | null> {
   const roots = (options.roots ?? defaultAgyRoots()).filter(root => {
     try { return statSync(join(root, "presence")).isDirectory(); } catch { return false; }
   });
@@ -145,7 +150,8 @@ export async function pollAgySessions(options: { roots?: string[]; host?: string
     lockedPairs = parsed.filter((item): item is [string, string] =>
       Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(item[1])
     );
-  } catch {
+  } catch (error) {
+    options.onError?.(error);
     return null;
   }
   if (!lockedPairs.length) return [];
@@ -162,18 +168,19 @@ export async function pollAgySessions(options: { roots?: string[]; host?: string
     let hasDb = false;
     try { hasDb = statSync(dbPath).isFile(); } catch { hasDb = false; }
     if (hasDb && ids.length) {
-      let db: Database | undefined;
       try {
-        db = new Database(dbPath, { readonly: true });
         const placeholders = ids.map(() => "?").join(",");
-        const rows = db.query(
+        const rows = readAgySummaryDb(dbPath, db => db.query(
           `SELECT conversation_id, title, workspace_uris, status, nesting_depth, parent_conversation_id, killed, not_fully_idle FROM conversation_summaries WHERE conversation_id IN (${placeholders})`
-        ).all(...ids) as Array<Record<string, any>>;
+        ).all(...ids) as Array<Record<string, any>>);
         for (const row of rows) {
           if (typeof row.conversation_id === "string") summaryById.set(row.conversation_id, row);
         }
-      } catch { /* summary DB is optional enrichment */ }
-      finally { try { db?.close(); } catch { /* ignore */ } }
+      } catch (error) {
+        // With a summary DB present, an unreadable DB means child conversations cannot be told apart from roots: unknown, not a list.
+        options.onError?.(error);
+        return null;
+      }
     }
     for (const id of ids) {
       if (seen.has(id)) continue;

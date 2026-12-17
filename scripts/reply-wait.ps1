@@ -27,8 +27,9 @@ try {
         $remainingMilliseconds = [Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if ($remainingMilliseconds -le 0) { break }
         $requestTimeout = [int][Math]::Min(60000, $remainingMilliseconds)
+        # fence=1: this waiter seeds the fence cache itself (Write-DashWindowsFenceCache), so it can take autopilot replies.
         $url = $config.HubBase + '/reply/wait/claude?session=' + $encodedSession +
-            '&waiter=' + $waiter + '&started=' + $started + '&wait=50'
+            '&waiter=' + $waiter + '&started=' + $started + '&wait=50&fence=1'
         $result = $null
         try {
             $result = Invoke-DashWindowsHttp -Uri $url -HostLabel $config.HostLabel `
@@ -88,7 +89,11 @@ try {
             $failures = 0
             continue
         }
-        if ($null -ne $result -and $result.StatusCode -in @(400, 403, 404, 409, 410)) { exit 0 }
+        if ($null -ne $result -and $result.StatusCode -in @(409, 410)) { exit 0 }
+        if ($null -ne $result -and $result.StatusCode -in @(400, 403, 404)) {
+            [System.Console]::Error.WriteLine(('dash reply wait {0} (host {1}); waiter stopped' -f $result.StatusCode, $config.HostLabel))
+            exit 0
+        }
 
         $failures++
         $delay = [Math]::Min(30, 5 * $failures)

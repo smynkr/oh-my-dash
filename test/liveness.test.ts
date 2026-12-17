@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { parseClaudeAgents, pollClaudeAgents, resolveClaudeBin, type LivenessRecord } from "../src/liveness.ts";
+import { parseClaudeAgents, parseClaudeAgentsOutput, pollClaudeAgents, resolveClaudeBin, type LivenessRecord } from "../src/liveness.ts";
 
 test("Claude agent parser accepts both response shapes and rejects other data", () => {
   const agent = { sessionId: "synthetic-s1", pid: 10, cwd: "/synthetic", name: "Test", status: "idle" };
@@ -7,6 +7,24 @@ test("Claude agent parser accepts both response shapes and rejects other data", 
   expect(parseClaudeAgents([agent, { pid: 12 }], "peer1")).toEqual(expected);
   expect(parseClaudeAgents({ agents: [agent] }, "peer1")).toEqual(expected);
   expect(() => parseClaudeAgents({ foo: 1 }, "peer1")).toThrow("Invalid Claude agents response");
+});
+
+// The error code is what /healthz and the log show, so each probe failure cause needs its own code.
+const codeOf = (run: () => unknown): unknown => {
+  try { run(); } catch (error) { return (error as { code?: unknown }).code; }
+  return "no error";
+};
+
+test("Claude probe output that is not JSON fails with ENOTJSON and no output text", () => {
+  expect(codeOf(() => parseClaudeAgentsOutput("synthetic not json"))).toBe("ENOTJSON");
+  try { parseClaudeAgentsOutput("synthetic not json"); }
+  catch (error) { expect((error as Error).message).not.toContain("synthetic not json"); }
+});
+
+test("Claude probe JSON of the wrong shape fails with EBADSHAPE, apart from non-JSON output", () => {
+  expect(codeOf(() => parseClaudeAgents({ foo: 1 }, "peer1"))).toBe("EBADSHAPE");
+  expect(codeOf(() => parseClaudeAgents(parseClaudeAgentsOutput('{"foo":1}'), "peer1"))).toBe("EBADSHAPE");
+  expect(codeOf(() => parseClaudeAgents(parseClaudeAgentsOutput("[]"), "peer1"))).toBe("no error");
 });
 
 test("a failed Claude poll rejects instead of reporting an empty successful list", async () => {

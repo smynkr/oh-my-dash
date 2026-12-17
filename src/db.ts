@@ -1283,18 +1283,21 @@ export class DashDB {
     const key = sessionKey(event);
     if (this.getSession(key)?.status === "ended") return { ok: false, reason: "session_ended" };
     if (this.getQuestionInvocation(id) || this.questionForToolUse(key, toolUseId)) return { ok: false, reason: "duplicate" };
-    this.applyEvent({ ...event, questionIdentity: id, toolUseId, questionData: questions });
-    const replaced = this.sqlite.transaction(() => {
-      const old = this.sqlite.query("SELECT question_id FROM question_invocations WHERE session_key=? AND state IN ('pending','answered')")
-        .all(key) as Row[];
-      this.sqlite.query(`UPDATE question_invocations SET state='cancelled',answers_json=NULL,done_at=?,cancel_reason='replaced'
-        WHERE session_key=? AND state IN ('pending','answered')`).run(now,key);
-      this.sqlite.query(`INSERT INTO question_invocations
-        (question_id,session_key,tool_use_id,questions_json,state,created_at,expires_at)
-        VALUES(?,?,?,?,'pending',?,?)`).run(id,key,toolUseId,JSON.stringify(questions),now,now+ttlMs);
-      return old.map(row => String(row.question_id));
+    // One outer transaction: a failed invocation INSERT must not leave the session showing a question with no invocation.
+    return this.sqlite.transaction((): QuestionRegistration => {
+      this.applyEvent({ ...event, questionIdentity: id, toolUseId, questionData: questions });
+      const replaced = this.sqlite.transaction(() => {
+        const old = this.sqlite.query("SELECT question_id FROM question_invocations WHERE session_key=? AND state IN ('pending','answered')")
+          .all(key) as Row[];
+        this.sqlite.query(`UPDATE question_invocations SET state='cancelled',answers_json=NULL,done_at=?,cancel_reason='replaced'
+          WHERE session_key=? AND state IN ('pending','answered')`).run(now,key);
+        this.sqlite.query(`INSERT INTO question_invocations
+          (question_id,session_key,tool_use_id,questions_json,state,created_at,expires_at)
+          VALUES(?,?,?,?,'pending',?,?)`).run(id,key,toolUseId,JSON.stringify(questions),now,now+ttlMs);
+        return old.map(row => String(row.question_id));
+      })();
+      return { ok: true, dto: this.getSession(key)!, replaced };
     })();
-    return { ok: true, dto: this.getSession(key)!, replaced };
   }
   answerQuestion(id: string, key: string, toolUseId: string, answers: Record<string, string>,
     source: ReplySource, actor: string, listener: ReplyAuditListener, now: number,

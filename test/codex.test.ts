@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createCodexAdapter, codexHealthLine, codexIdentitiesFromEnv, type CodexAdapter, type CodexAdapterOptions, type CodexIdentityConfig } from "../src/codex.ts";
+import { CodexAdapterClosedError, createCodexAdapter, codexHealthLine, codexIdentitiesFromEnv, type CodexAdapter, type CodexAdapterOptions, type CodexIdentityConfig } from "../src/codex.ts";
 import { DashDB } from "../src/db.ts";
 import type { LivenessRecord } from "../src/liveness.ts";
 import type { NormalizedEvent } from "../src/normalize.ts";
@@ -52,6 +52,7 @@ type FakeServerConfig = {
   failAfterInitialSync?: string[];
   crashFirstLaunch?: boolean;
   crashDelayMs?: number;
+  crashEveryLaunch?: boolean;
   endlessArchivedPages?: boolean;
 };
 
@@ -303,6 +304,8 @@ function startAdapter(options: {
   now?: () => number;
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
+  restartStableMs?: number;
+  controlPollTimeoutMs?: number;
   spawnImpl?: NonNullable<CodexAdapterOptions["spawnImpl"]>;
 }): { adapter: CodexAdapter; events: NormalizedEvent[]; liveness: LivenessRecord[][]; errors: string[] } {
   const events: NormalizedEvent[] = [];
@@ -334,6 +337,10 @@ function startAdapter(options: {
     retryDelayMs: options.retryDelayMs ?? 50,
     requestTimeoutMs: options.requestTimeoutMs ?? 1_000,
     restartDelayMs: options.restartDelayMs ?? 50,
+    ...(options.restartStableMs !== undefined ? { restartStableMs: options.restartStableMs } : {}),
+    ...(options.controlPollTimeoutMs !== undefined ? { controlPollTimeoutMs: options.controlPollTimeoutMs } : {}),
+    // No jitter, so backoff waits are exact in tests.
+    random: () => 0,
     onEvent: event => { events.push(event); changes.notify(); },
     onLiveness: records => { liveness.push(records); changes.notify(); },
     onError: (area, code) => { errors.push(`${area}: ${code}`); changes.notify(); },
@@ -363,26 +370,39 @@ test("Codex identity configuration requires explicit homes and canonicalizes ali
 
 describe("Codex app-server adapter", () => {
   test("the runner's health line names only unhealthy profiles and newly dropped events", () => {
-    const ready = { accountAlias:"a", state:"ready" as const, loaded:1, version:"0.160.0", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:0 };
-    expect(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready] })).toBeNull();
-    expect(codexHealthLine({ enabled:true, forwardEvictions:3, identities:[ready] }, 3)).toBeNull();
-    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:4, identities:[ready] }, 3)!)).toEqual({ forwardEvictions:4, identities:[] });
+    const ready = { accountAlias:"a", state:"ready" as const, loaded:1, version:"0.160.0", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:0,
+      restarts:0, lastExitAgoMs:null };
+    const base = { enabled:true, controlWaitsQueued:0, oldestControlWaitAgeMs:null };
+    expect(codexHealthLine({ ...base, forwardEvictions:0, identities:[ready] })).toBeNull();
+    expect(codexHealthLine({ ...base, forwardEvictions:3, identities:[ready] }, 3)).toBeNull();
+    expect(JSON.parse(codexHealthLine({ ...base, forwardEvictions:4, identities:[ready] }, 3)!)).toEqual({ forwardEvictions:4, identities:[] });
     const failing = { ...ready, accountAlias:"b", syncFailures:2, lastSyncOkAgoMs:90_000 };
     const offline = { ...ready, accountAlias:null, state:"offline" as const, lastSyncOkAgoMs:null };
-    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready, failing, offline] })!)).toEqual({
+    expect(JSON.parse(codexHealthLine({ ...base, forwardEvictions:0, identities:[ready, failing, offline] })!)).toEqual({
       forwardEvictions:0,
       identities:[
-        { accountAlias:"b", state:"ready", syncFailures:2, lastSyncOkAgoMs:90_000, controlPollFailing:0 },
-        { accountAlias:null, state:"offline", syncFailures:0, lastSyncOkAgoMs:null, controlPollFailing:0 },
+        { accountAlias:"b", state:"ready", syncFailures:2, lastSyncOkAgoMs:90_000, controlPollFailing:0, restarts:0, lastExitAgoMs:null },
+        { accountAlias:null, state:"offline", syncFailures:0, lastSyncOkAgoMs:null, controlPollFailing:0, restarts:0, lastExitAgoMs:null },
       ],
     });
     // A reply poll that cannot reach the hub keeps the line printing, and the line stops once it answers.
     const polling = { ...ready, accountAlias:"c", controlPollFailing:1 };
-    expect(JSON.parse(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready, polling] })!)).toEqual({
+    expect(JSON.parse(codexHealthLine({ ...base, forwardEvictions:0, identities:[ready, polling] })!)).toEqual({
       forwardEvictions:0,
-      identities:[{ accountAlias:"c", state:"ready", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:1 }],
+      identities:[{ accountAlias:"c", state:"ready", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:1, restarts:0, lastExitAgoMs:null }],
     });
-    expect(codexHealthLine({ enabled:true, forwardEvictions:0, identities:[ready] })).toBeNull();
+    expect(codexHealthLine({ ...base, forwardEvictions:0, identities:[ready] })).toBeNull();
+    // An app-server that exited within the last minute shows even though it is ready again; an older exit does not.
+    const restarted = { ...ready, accountAlias:"d", restarts:2, lastExitAgoMs:30_000 };
+    expect(JSON.parse(codexHealthLine({ ...base, forwardEvictions:0, identities:[ready, restarted] })!)).toEqual({
+      forwardEvictions:0,
+      identities:[{ accountAlias:"d", state:"ready", syncFailures:0, lastSyncOkAgoMs:5, controlPollFailing:0, restarts:2, lastExitAgoMs:30_000 }],
+    });
+    expect(codexHealthLine({ ...base, forwardEvictions:0, identities:[{ ...restarted, lastExitAgoMs:60_000 }] })).toBeNull();
+    // Reply polls queued for a long-poll slot keep the line printing, with the oldest wait's age.
+    expect(JSON.parse(codexHealthLine({ ...base, controlWaitsQueued:3, oldestControlWaitAgeMs:12_000, forwardEvictions:0, identities:[ready] })!)).toEqual({
+      forwardEvictions:0, controlWaitsQueued:3, oldestControlWaitAgeMs:12_000, identities:[],
+    });
   });
 
   test("discovers and identity-maps app-server threads while ingesting prompts, output, and liveness", async () => {
@@ -475,8 +495,33 @@ describe("Codex app-server adapter", () => {
     await waitUntil(() => hub.codexIngests.some(item => item.event.sessionId === session && item.event.kind === "response"));
     const forwarded = hub.codexIngests.find(item => item.event.sessionId === session && item.event.kind === "response")!;
     expect(forwarded.eventId).toMatch(/^[0-9a-f]{64}$/);
-    expect(forwarded.eventId).toBe(createHash("sha256").update(threadId).update("\0").update(turnId).update("\0")
-      .update(JSON.stringify(forwarded.event)).digest("hex"));
+    const event = forwarded.event;
+    expect(forwarded.eventId).toBe(createHash("sha256").update(JSON.stringify([event.harness, event.host, event.sessionId, threadId, turnId,
+      event.kind, event.detail ?? null, event.ts, createHash("sha256").update(String(event.text ?? "")).digest("hex")])).digest("hex"));
+  }, 10_000);
+
+  test("a turn forwarded live keeps its event id when a restarted adapter backfills it", async () => {
+    const home = makeHome("live-then-backfill-home"), hub = new FakeControlHub();
+    activeHub = hub;
+    const threadId = "live_backfill_thread", turnId = "live_backfill_turn";
+    const session = sessionIdFor("LiveBackfill", threadId);
+    const turnsFile = join(home, "turns.json");
+    writeFileSync(turnsFile, JSON.stringify([activeTurn(turnId, "live prompt")]));
+    const fixture = { profiles: { [basename(home)]: { threadId, title:"Live then backfill", turnsFile } } };
+    const responses = () => hub.codexIngests.filter(item => item.event.sessionId === session && item.event.kind === "response");
+    const first = startAdapter({ identities:[{accountAlias:"LiveBackfill",codeHome:home}], fixture, hub, pollIntervalMs: 250 });
+    await first.adapter.waitForReady(5_000);
+    await waitUntil(() => first.events.some(event => event.kind === "prompt"));
+    writeFileSync(turnsFile, JSON.stringify([completedTurn(turnId, "live prompt", "live output")]));
+    await waitUntil(() => responses().length === 1);
+    first.adapter.close();
+    const second = startAdapter({ identities:[{accountAlias:"LiveBackfill",codeHome:home}], fixture, hub, pollIntervalMs: 250 });
+    await second.adapter.waitForReady(5_000);
+    await waitUntil(() => responses().length === 2);
+    const [live, backfill] = responses();
+    expect(live?.event.responseSource).toBeUndefined();
+    expect(backfill?.event.responseSource).toBe("backfill");
+    expect(backfill?.eventId).toBe(live!.eventId);
   }, 10_000);
   test("session snapshot events get unique IDs after app-server restart", async () => {
     const home = makeHome("session-start-restart-event-id-home"), hub = new FakeControlHub();
@@ -1598,6 +1643,80 @@ describe("Codex app-server adapter", () => {
     });
     await waitFor(() => launches.length >= 2 && adapter.health().identities[0]?.state === "ready", 8_000);
     expect(launches[1]! - exits[0]!).toBeLessThan(1_000);
+  }, 10_000);
+
+  test("restart backoff keeps growing while a child that synced keeps dying inside the stability window", async () => {
+    const home = makeHome("unstable-child-home");
+    const launches: number[] = [];
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"Unstable",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"unstable_thread" } }, crashEveryLaunch: true, crashDelayMs: 300 },
+      restartDelayMs: 50,
+      spawnImpl: ((command: string, args: readonly string[], spawnOptions?: SpawnOptions) => { launches.push(Date.now()); return spawn(command, args, spawnOptions ?? {}); }) as NonNullable<CodexAdapterOptions["spawnImpl"]>,
+    });
+    await waitFor(() => launches.length >= 5, 8_000);
+    const identity = adapter.health().identities[0]!;
+    adapter.close();
+    const gaps = launches.slice(1, 5).map((at, index) => at - launches[index]!);
+    // Each gap is 300 ms of life plus a delay of 50, 100, 200 then 400 ms; a reset after each sync keeps them flat.
+    expect(gaps[3]! - gaps[0]!).toBeGreaterThanOrEqual(250);
+    expect(identity.restarts).toBeGreaterThanOrEqual(4);
+    expect(identity.lastExitAgoMs).toBeGreaterThanOrEqual(0);
+  }, 10_000);
+
+  test("health shows queued control waits past the 64-wait cap and the oldest one's age", async () => {
+    const home = makeHome("poll-queue-health-home"), hub = new FakeControlHub();
+    activeHub = hub;
+    const threadIds = Array.from({ length:68 },(_, index) => `poll_queue_thread_${String(index).padStart(2,"0")}`);
+    const { adapter } = startAdapter({
+      identities:[{accountAlias:"PollQueue",codeHome:home}],
+      hub,
+      fixture:{profiles:{[basename(home)]:{ threadId:threadIds[0]!,threadIds,title:"Poll queue" }}},
+    });
+    await adapter.waitForReady(5_000);
+    await waitUntil(() => hub.activeWaits === 64);
+    expect(adapter.health().controlWaitsQueued).toBe(4);
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 100));
+    expect(adapter.health().oldestControlWaitAgeMs).toBeGreaterThanOrEqual(80);
+  }, 10_000);
+
+  test("waitForReady reports a close before readiness as closed, not as a missed deadline", async () => {
+    const home = makeHome("closed-before-ready-home");
+    const { adapter } = startAdapter({
+      identities: [{ accountAlias:"ClosedEarly",codeHome:home }],
+      fixture: { profiles: { [basename(home)]: { threadId:"closed_early_thread" } }, timeoutMethods: ["initialize"] },
+      requestTimeoutMs: 5_000,
+    });
+    const ready = adapter.waitForReady(5_000).then(() => null, (error: unknown) => error);
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 100));
+    adapter.close();
+    const error = await ready;
+    expect(error).toBeInstanceOf(CodexAdapterClosedError);
+  }, 10_000);
+
+  test("a control long poll that never answers times out and is retried as a transport failure", async () => {
+    const home = makeHome("poll-timeout-home");
+    const attempts: number[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("/reply/wait/")) {
+        attempts.push(Date.now());
+        return await new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const hub = new FakeControlHub();
+    activeHub = hub;
+    const { adapter, errors } = startAdapter({
+      identities: [{ accountAlias:"PollTimeout",codeHome:home }],
+      hub,
+      fetchImpl,
+      fixture: { profiles: { [basename(home)]: { threadId:"poll_timeout_thread" } } },
+      controlPollTimeoutMs: 200,
+    });
+    await adapter.waitForReady(5_000);
+    await waitFor(() => attempts.length >= 2, 5_000);
+    expect(errors).toContain("codex control: poll_transport_error");
+    expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(200);
   }, 10_000);
 
   test("labels a thread/list timeout with its reason and method", async () => {

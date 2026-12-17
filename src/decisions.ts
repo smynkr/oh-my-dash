@@ -90,9 +90,10 @@ function finalParagraph(lines: Row[]): number {
 }
 
 function keyToken(text: string, key: string): boolean {
-  if (/^\d+$/.test(key)) return new RegExp(`(?<![0-9A-Za-z.])${key}(?![0-9]|\\.[0-9])`).test(text);
-  const lower = key.toLowerCase();
-  return new RegExp(`(?<![A-Za-z0-9'’])${key}(?![A-Za-z0-9'’])`).test(text) ||
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (/^\d+$/.test(key)) return new RegExp(`(?<![0-9A-Za-z.])${esc(key)}(?![0-9]|\\.[0-9])`).test(text);
+  const lower = esc(key.toLowerCase());
+  return new RegExp(`(?<![A-Za-z0-9'’])${esc(key)}(?![A-Za-z0-9'’])`).test(text) ||
     new RegExp(`(?<![A-Za-z0-9])\\(${lower}\\)|(?<![A-Za-z0-9(])${lower}\\)|\\boption\\s+${lower}\\b`, "i").test(text);
 }
 const labelNamed = (text: string, option: DecisionOption) =>
@@ -172,6 +173,8 @@ function alternatives(src: string, [start, end]: Span): Opt[] {
     const last = cuts[cuts.length - 1]!, lead = /^\s*or\s+/i.exec(src.slice(last[0], last[1]));
     if (lead) last[0] += lead[0].length;
   }
+  // Keys run A..Z; a 27th alternative would get the key "[", so the whole list is refused.
+  if (cuts.length > 26) return [];
   const out: Opt[] = [];
   for (const cut of cuts) {
     let [s, e] = trimSpan(src, cut[0], cut[1]);

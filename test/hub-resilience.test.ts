@@ -194,6 +194,24 @@ test("a heartbeat that brings a session back is still broadcast when recording i
   } finally { await stream.close(); }
 });
 
+test("a repeated identical report of an ended session is not broadcast again", async () => {
+  const key = `${localHost()}|omp|omp_ended`;
+  const stream = new SseReader((await fetch(`${base}/api/stream`)).body!.getReader());
+  try {
+    await stream.nextFrame();
+    await ompEvent("omp_ended", "session_start");
+    expect(await stream.nextEvent("session")).toMatchObject({ key, status: "your_turn" });
+    await ompEvent("omp_ended", "session_end");
+    expect(await stream.nextEvent("session")).toMatchObject({ key, status: "ended" });
+    // One pending read serves the quiet check: a second read would consume a later frame.
+    const next = stream.nextEvent("session");
+    expect(await ompEvent("omp_ended", "session_end")).toMatchObject({ status: 200 });
+    const second = await Promise.race([next.then(() => "event"), new Promise<string>(resolve => setTimeout(() => resolve("quiet"), 250))]);
+    expect(second).toBe("quiet");
+    expect(app.db.getSession(key)).toMatchObject({ status: "ended" });
+  } finally { await stream.close(); }
+});
+
 test("health answers with its counters when the database cannot be read", async () => {
   await post("/ingest/claude", "{not json", { "X-Dash-Host": "synthetic-host" });
   app.db.countSessions = () => { throw new Error("synthetic read failure"); };

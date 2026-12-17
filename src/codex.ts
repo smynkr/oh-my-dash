@@ -30,6 +30,12 @@ export interface CodexAdapterOptions {
   retryDelayMs?: number;
   requestTimeoutMs?: number;
   restartDelayMs?: number;
+  /** How long a child must stay up before the restart backoff returns to restartDelayMs. Default 60 s. */
+  restartStableMs?: number;
+  /** Client timeout for one reply long poll; the hub answers within 55 s. Default 65 s. */
+  controlPollTimeoutMs?: number;
+  /** Random source in [0, 1) for retry jitter. */
+  random?: () => number;
   onEvent: (event: NormalizedEvent) => void | Promise<void>;
   onLiveness: (records: LivenessRecord[]) => void | Promise<void>;
   onError?: (area: string, code: string) => void;
@@ -45,11 +51,19 @@ export interface CodexIdentityHealth {
   lastSyncOkAgoMs: number | null;
   /** Reply pollers whose most recent poll failed: a transport error or an HTTP 5xx. */
   controlPollFailing: number;
+  /** App-server children restarted after an exit or failed start. */
+  restarts: number;
+  /** Milliseconds since the last child exit or failed start, or null if none. */
+  lastExitAgoMs: number | null;
 }
 export interface CodexAdapterHealth {
   enabled: boolean;
   /** Unsent events dropped because the forwarding queue was full. */
   forwardEvictions: number;
+  /** Reply pollers waiting for one of the 64 long-poll slots. */
+  controlWaitsQueued: number;
+  /** Milliseconds the longest-waiting queued poller has waited, or null if none is queued. */
+  oldestControlWaitAgeMs: number | null;
   identities: CodexIdentityHealth[];
 }
 export interface CodexAdapter {
@@ -59,19 +73,24 @@ export interface CodexAdapter {
   close(): void;
 }
 
+/** A profile whose app-server exited this recently shows on the once-a-minute line even when it is ready again. */
+const recentExitMs = 60_000;
 /**
- * Status line for the source runner's log: the profiles that are not ready, whose sync is failing or whose reply
- * poll is failing, and the number of dropped events. Null while every profile is healthy and nothing was dropped
- * since `lastEvictions`.
+ * Status line for the source runner's log: the profiles that are not ready, whose sync or reply poll is failing,
+ * or whose app-server exited in the last minute; the reply polls queued for a long-poll slot; and the number of
+ * dropped events. Null while every profile is healthy, nothing is queued and nothing was dropped since `lastEvictions`.
  */
 export function codexHealthLine(health: CodexAdapterHealth, lastEvictions = 0): string | null {
   const unhealthy = health.identities.filter(identity => identity.state !== "ready" || identity.syncFailures > 0 ||
-    identity.controlPollFailing > 0);
-  if (!unhealthy.length && health.forwardEvictions <= lastEvictions) return null;
-  return JSON.stringify({ forwardEvictions: health.forwardEvictions, identities: unhealthy.map(identity => ({
-    accountAlias: identity.accountAlias, state: identity.state, syncFailures: identity.syncFailures,
-    lastSyncOkAgoMs: identity.lastSyncOkAgoMs, controlPollFailing: identity.controlPollFailing,
-  })) });
+    identity.controlPollFailing > 0 || (identity.lastExitAgoMs !== null && identity.lastExitAgoMs < recentExitMs));
+  if (!unhealthy.length && health.forwardEvictions <= lastEvictions && health.controlWaitsQueued === 0) return null;
+  return JSON.stringify({ forwardEvictions: health.forwardEvictions,
+    ...(health.controlWaitsQueued > 0 ? { controlWaitsQueued: health.controlWaitsQueued, oldestControlWaitAgeMs: health.oldestControlWaitAgeMs } : {}),
+    identities: unhealthy.map(identity => ({
+      accountAlias: identity.accountAlias, state: identity.state, syncFailures: identity.syncFailures,
+      lastSyncOkAgoMs: identity.lastSyncOkAgoMs, controlPollFailing: identity.controlPollFailing,
+      restarts: identity.restarts, lastExitAgoMs: identity.lastExitAgoMs,
+    })) });
 }
 
 const hostPattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -181,6 +200,14 @@ export function codexIdentitiesFromEnv(env: NodeJS.ProcessEnv = process.env): Co
     throw new Error("Multiple Codex identities require a distinct accountAlias for each profile");
   }
   return identities;
+}
+
+/** waitForReady's rejection when the adapter was closed before any identity became ready. */
+export class CodexAdapterClosedError extends Error {
+  constructor() {
+    super("Codex adapter was closed before an identity became ready");
+    this.name = "CodexAdapterClosedError";
+  }
 }
 
 export class CodexRpcError extends Error {
@@ -464,6 +491,9 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
   const retryDelayMs = Math.max(50, options.retryDelayMs ?? 2_000);
   const requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 15_000);
   const restartDelayMs = Math.max(50, options.restartDelayMs ?? 1_000);
+  const restartStableMs = Math.max(0, options.restartStableMs ?? 60_000);
+  const controlPollTimeoutMs = Math.max(100, options.controlPollTimeoutMs ?? 65_000);
+  const random = options.random ?? Math.random;
   const hub = options.hubUrl ? new URL(options.hubUrl).origin : undefined;
   const shouldForward = Boolean(hub && options.forwardEvents);
   const profiles = options.identities.map(identity => ({
@@ -495,6 +525,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     syncAgain: false,
     syncFailures: 0,
     lastSyncOkAt: undefined as number | undefined,
+    restarts: 0,
+    lastExitAt: undefined as number | undefined,
   }));
   const maxConcurrentControlWaiters = 64;
   type ControlWaitRequest = {
@@ -503,6 +535,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     key: string;
     first: boolean;
     order: number;
+    enqueuedAt: number;
     controller: AbortController;
     resolve: (release: (() => void) | undefined) => void;
     onAbort: () => void;
@@ -569,7 +602,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     };
     request = {
       profile, threadId, key, first: !admittedControlSessions.has(key),
-      order: controlWaitOrder++, controller, resolve, onAbort,
+      order: controlWaitOrder++, enqueuedAt: now(), controller, resolve, onAbort,
     };
     pendingControlWaits.push(request);
     controller.signal.addEventListener("abort", onAbort, { once: true });
@@ -637,11 +670,16 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
     await options.onEvent(event);
     if (!shouldForward) return;
     const digest = createHash("sha256");
-    if (turnIdentity) digest.update(turnIdentity.threadId).update("\0").update(turnIdentity.turnId).update("\0");
-    else if (event.kind === "session_start") {
-      digest.update(sessionStartEventNamespace).update("\0").update(String(++sessionStartEventSequence)).update("\0");
+    // A turn's id covers only what identifies it, so a restart that re-emits it as backfill reuses the same id.
+    if (turnIdentity) digest.update(JSON.stringify([event.harness, event.host, event.sessionId, turnIdentity.threadId,
+      turnIdentity.turnId, event.kind, event.detail ?? null, event.ts, createHash("sha256").update(event.text ?? "").digest("hex")]));
+    else {
+      if (event.kind === "session_start") {
+        digest.update(sessionStartEventNamespace).update("\0").update(String(++sessionStartEventSequence)).update("\0");
+      }
+      digest.update(JSON.stringify(event));
     }
-    const eventId = digest.update(JSON.stringify(event)).digest("hex");
+    const eventId = digest.digest("hex");
     if (!pendingForward.has(eventId)) pendingForward.set(eventId, event);
     if (pendingForward.size > 2_000) {
       pendingForward.delete(pendingForward.keys().next().value!);
@@ -815,7 +853,9 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
       let invalidDelivery = false;
       let requestFailed = false;
       try {
-        response = await fetcher(url, { headers: { "X-Dash-Host": options.host }, signal: controller.signal });
+        // A half-open connection must not hold the slot forever; the timeout counts as a transport failure.
+        response = await fetcher(url, { headers: { "X-Dash-Host": options.host },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(controlPollTimeoutMs)]) });
         if (response.status === 200) {
           try { raw = await response.json(); } catch { invalidDelivery = true; }
         }
@@ -830,7 +870,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         // Stopping the poller ends the wait at once, so a long backoff cannot hold up shutdown.
         await new Promise<void>(resolvePromise => {
           const finish = () => { clearTimeout(timer); controller.signal.removeEventListener("abort", finish); resolvePromise(); };
-          const timer = setTimeout(finish, transportDelay);
+          const timer = setTimeout(finish, transportDelay + Math.floor(transportDelay * 0.25 * random()));
           controller.signal.addEventListener("abort", finish, { once: true });
         });
         if (controller.signal.aborted) return;
@@ -1185,6 +1225,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
   async function runProfile(profile: typeof profiles[number]): Promise<void> {
     let delay = restartDelayMs;
     while (!closed) {
+      let startedAt: number | undefined;
       const app = new CodexAppServer({ command, args, identity: profile.identity, spawnImpl, timeoutMs: requestTimeoutMs,
         onNotification: method => {
           if (method === "turn/started" || method === "turn/completed" || method === "thread/started" || method === "thread/updated") {
@@ -1211,9 +1252,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         const verified160 = supports160(profile.version);
         profile.features = { turnStart: verified160, turnSteer: verified160, turnInterrupt: verified160 };
         profile.state = "ready";
+        startedAt = performance.now();
         await syncSafely(profile, app);
-        // Only a child that survives its first sync has proved stable; one that dies earlier keeps the backoff.
-        if (!app.isExited) delay = restartDelayMs;
         const exited = app.waitForExit().then(() => "exit" as const);
         while (!closed && profile.app === app && !app.isExited) {
           const { promise: tick, resolve: resolveTick } = Promise.withResolvers<"tick">();
@@ -1240,6 +1280,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         if (profile.app === app) profile.app = undefined;
       }
       if (closed) break;
+      profile.restarts++;
+      profile.lastExitAt = now();
+      // Only a child that stayed up for the stability window has proved stable; any shorter life keeps the backoff.
+      if (startedAt !== undefined && performance.now() - startedAt >= restartStableMs) delay = restartDelayMs;
       const { promise: delayElapsed, resolve: resolveDelay } = Promise.withResolvers<void>();
       const timer = setTimeout(resolveDelay, delay);
       const shouldRetry = await Promise.race([delayElapsed.then(() => true), closedSignal.then(() => false)]);
@@ -1267,14 +1311,19 @@ export function createCodexAdapter(options: CodexAdapterOptions): CodexAdapter {
         setTimeout(resolve, 20);
         await promise;
       }
+      if (closed) throw new CodexAdapterClosedError();
       throw new Error("Codex app-server identities did not become ready before the deadline");
     },
     health() {
-      return { enabled: started && !closed, forwardEvictions, identities: profiles.map(profile => ({
+      const oldestWait = pendingControlWaits.reduce<number | undefined>((oldest, request) =>
+        oldest === undefined || request.enqueuedAt < oldest ? request.enqueuedAt : oldest, undefined);
+      return { enabled: started && !closed, forwardEvictions, controlWaitsQueued: pendingControlWaits.length,
+        oldestControlWaitAgeMs: oldestWait === undefined ? null : Math.max(0, now() - oldestWait), identities: profiles.map(profile => ({
         accountAlias: profile.identity.accountAlias ?? null, state: profile.state, loaded: profile.loaded.size,
         version: profile.version ?? null, syncFailures: profile.syncFailures,
         lastSyncOkAgoMs: profile.lastSyncOkAt === undefined ? null : Math.max(0, now() - profile.lastSyncOkAt),
-        controlPollFailing: profile.failingControlPolls.size,
+        controlPollFailing: profile.failingControlPolls.size, restarts: profile.restarts,
+        lastExitAgoMs: profile.lastExitAt === undefined ? null : Math.max(0, now() - profile.lastExitAt),
       })) };
     },
     close() {

@@ -270,7 +270,7 @@ describe("reply broker", () => {
         const reply = f.submit("hello", source, source === "autopilot" ? 0 : undefined);
         expect(reply).toMatchObject({ source, actor: source === "web" ? "web:loopback" :
           source === "telegram" ? "telegram:123" : "autopilot:goal:1", answersTurn: source === "autopilot" ? 0 : null });
-        const delivered = await f.broker.waitClaude(f.key, waiter, 1, 100);
+        const delivered = await f.broker.waitClaude(f.key, waiter, 1, 100, undefined, source === "autopilot");
         if (source === "autopilot") {
           expect(delivered.status).toBe(200);
           if (delivered.status !== 200 || typeof delivered.reply !== "string") throw new Error("expected autopilot delivery envelope");

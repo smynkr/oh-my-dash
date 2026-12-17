@@ -229,6 +229,7 @@ export function createDashServer(options: ServerOptions = {}) {
   const lastRemoteLiveness = new Map<string, number>();
   const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
+  // Last emitted DTO per session, as a 64-bit hash: a full copy per session grows without bound.
   const lastDto = new Map<string, string>();
   let telegram: ReturnType<typeof createTelegram> | undefined;
   let autopilotController: AutopilotController | undefined;
@@ -248,8 +249,9 @@ export function createDashServer(options: ServerOptions = {}) {
     // Usage is display-only: a usage change alone is never a session change (it is sent with force instead).
     const { usage: _usage, ...compared } = dto;
     const semantic = JSON.stringify({ ...compared, capabilities: { actions, delivery }, approvals: session.approvals?.map(approval => approval.id) });
-    if (!force && lastDto.get(dto.key) === semantic) return false;
-    lastDto.set(dto.key, semantic);
+    const fingerprint = String(Bun.hash(semantic));
+    if (!force && lastDto.get(dto.key) === fingerprint) return false;
+    lastDto.set(dto.key, fingerprint);
     const serialized = JSON.stringify(session);
     const message = encoder.encode(`event: session\ndata: ${serialized}\n\n`);
     for (const client of [...clients]) try { client.enqueue(message); } catch { clients.delete(client); }
@@ -521,7 +523,7 @@ export function createDashServer(options: ServerOptions = {}) {
   async function runBackfill() {
     let sessions = 0, responses = 0;
     try {
-      for (const item of await scanBackfill()) {
+      for (const item of await scanBackfill(undefined, { onAgyError: error => reportError("agy backfill", error) })) {
         const before = db.countResponses();
         send(db.addBackfill(item));
         sessions++;
@@ -560,7 +562,7 @@ export function createDashServer(options: ServerOptions = {}) {
     } catch (error) { reportError("omp liveness", error); }
     try { for (const dto of db.sweepStaleOmp(now())) send(dto); }
     catch (error) { reportError("omp sweep", error); }
-    const defaultPollAgy = options.pollClaude || options.pollOmp ? async () => null : pollAgySessions;
+    const defaultPollAgy = options.pollClaude || options.pollOmp ? async () => null : () => pollAgySessions({ onError: error => reportError("agy liveness", error) });
     try {
       const agy = await (options.pollAgy ?? defaultPollAgy)();
       if (Array.isArray(agy)) {
@@ -899,10 +901,12 @@ export function createDashServer(options: ServerOptions = {}) {
     if (path === "/reply/wait/claude" || path === "/reply/wait/omp" || path === "/reply/wait/codex" || path === "/reply/wait/agy" || path === "/reply/ack" || path === "/reply/commit") {
       if (!replies) return json({ error: "not found" }, 404);
       if (request.method === "GET" && path.startsWith("/reply/wait/")) {
-        if (["session", "waiter", "started", "wait", "commit"].some(name => url.searchParams.getAll(name).length > 1)) return json({ error: "bad request" }, 400);
+        if (["session", "waiter", "started", "wait", "commit", "fence"].some(name => url.searchParams.getAll(name).length > 1)) return json({ error: "bad request" }, 400);
         const session = url.searchParams.get("session"), waiter = url.searchParams.get("waiter");
         const rawStarted = url.searchParams.get("started"), rawWait = url.searchParams.get("wait");
         const rawCommit = url.searchParams.get("commit");
+        // Claude waiters opt in to autopilot replies by proving their reply script can seed the fence cache.
+        const rawFence = url.searchParams.get("fence");
         const waitSec = rawWait === null ? 50 : Number(rawWait);
         const isAgyWait = path.endsWith("agy");
         const minWait = isAgyWait ? 0 : 1;
@@ -910,6 +914,7 @@ export function createDashServer(options: ServerOptions = {}) {
           !rawStarted || !/^-?\d+$/.test(rawStarted) || !Number.isSafeInteger(Number(rawStarted)) ||
           (rawWait !== null && !/^\d+$/.test(rawWait)) || !Number.isInteger(waitSec) || waitSec < minWait || waitSec > 55 ||
           (rawCommit !== null && (path.endsWith("claude") || rawCommit !== "1")) ||
+          (rawFence !== null && (!path.endsWith("claude") || rawFence !== "1")) ||
           (isAgyWait && rawCommit !== "1") ||
           (path.endsWith("codex") && (!codexEnabled || rawCommit !== "1"))) return json({ error: "bad request" }, 400);
         const label = request.headers.get("X-Dash-Host");
@@ -922,12 +927,14 @@ export function createDashServer(options: ServerOptions = {}) {
             loopbackHostLabels.has(label) && targetSessionHost === label)
           : label === null || label === localHost();
         if (listener === "loopback" ? !loopbackHostAllowed :
-          (!hostLabel(label) || label === localHost() || (peers.get(peer) !== "*" && label !== peers.get(peer))))
+          (!hostLabel(label) || label === localHost() || (peers.get(peer) !== "*" && label !== peers.get(peer)))) {
+          reportError("reply wait", new Error("forbidden host label"));
           return json({ error: "forbidden" }, 403);
+        }
         disableTimeout();
         const leasePeer = listener === "loopback" ? "loopback" : peer;
         const result = harness === "claude"
-          ? await replies.waitClaude(key, waiter, Number(rawStarted), waitSec * 1000, request.signal)
+          ? await replies.waitClaude(key, waiter, Number(rawStarted), waitSec * 1000, request.signal, rawFence === "1")
           : harness === "codex"
             ? await replies.waitCodex(key, waiter, Number(rawStarted), waitSec * 1000, request.signal, leasePeer)
             : harness === "agy"
