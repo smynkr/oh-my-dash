@@ -483,6 +483,48 @@ For verification, use temporary settings and an isolated hub as described for qu
 
 To roll back, clear `DASH_APPROVALS` and reload: the helper then gets 404, prints nothing, and every prompt is answered in the terminal. To remove the hook, rerun the installer with your other options but without `--remote-approvals`; it removes the hook and the installed helper copy.
 
+### Optional token and cost estimates per Claude session
+
+With this mode, each Claude Code session shows the tokens it used and Claude Code's own cost estimate. The session card shows a pill such as `412k tok · ≈ $1.23`, and the expanded card lists the same figures per model. On a subscription plan the cost is the API-equivalent figure, not a bill.
+
+The totals count only what reached the hub. Claude Code retries a failed export for about 8 seconds and then drops it, so totals can be low after the hub or the network was down.
+
+Claude Code sends its telemetry log events to the hub. The hub reads only the `api_request` records, keeping the session id, model, token counts, cost and request ids, and drops everything else, including the account's email address and ids. Prompt text is exported only if `OTEL_LOG_USER_PROMPTS` is set, and the installer never sets it.
+
+No hub setting is needed. The hub accepts `POST /ingest/otel/v1/logs` through the same gate and host-label binding as its other ingest routes.
+
+To enable it on a Mac, run a dry run, then the real install, passing the same other options you use for the hooks. The installer removes any hook option it is not given.
+
+```sh
+cd "$HOME/.local/share/dash"
+bun run scripts/install-claude-hooks.ts --usage --dry-run
+bun run scripts/install-claude-hooks.ts --usage
+```
+
+On a remote machine, pass `--usage` to the deploy script on every run, as with the other options:
+
+```sh
+DASH_HUB="hub.example.ts.net:4777" bash scripts/deploy-remote.sh user@remote.example laptop-label --usage --apply
+```
+
+Restart running Claude Code sessions. They read these settings at startup.
+
+With `--usage`, the installer writes these variables to the `env` block of the user settings file:
+
+- `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `OTEL_LOGS_EXPORTER=otlp` and `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json`;
+- `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, the origin of `--url` followed by `/ingest/otel/v1/logs`;
+- `OTEL_EXPORTER_OTLP_LOGS_HEADERS=X-Dash-Host=<label>`, only when `--host` is given, as on a remote machine.
+
+The installer refuses, and changes nothing, when telemetry is already configured for another destination. That is the case when any of the first three variables is set without the hub's logs endpoint, or when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_HEADERS` is set, since a collector's address or authorization header could then reach the hub. It also refuses when one of the five already holds another value. Sending telemetry to both places needs an OpenTelemetry Collector, which dash does not set up. Change or remove those settings yourself, then run the installer again. The installer treats the logs endpoint as its own only when it is the hub's logs path on the host and port of `--url`, or on another address together with dash's `X-Dash-Host` header, as a remote install writes it. So a hub address or host label from an earlier remote install is replaced, and a collector elsewhere that happens to use the same path is never changed. On the hub itself, which has no header, an endpoint left from an earlier hub port is refused; remove it yourself.
+
+The installer checks only the user settings file. Variables set in your shell environment or in a project's `.claude/settings.json` are not checked, so review them yourself.
+
+An organization's managed settings file (`managed-settings.json`) takes precedence over user settings. If it sets any of these variables, the installer cannot override them.
+
+To check it, open `/healthz` and look at `usage`. `requests` rises while you work. A `refused` count that rises means a wrong host label. `invalid` should stay at 0.
+
+To turn it off, rerun the installer without `--usage`, which removes only the values dash wrote. `--uninstall` also removes them.
+
 ### Project rules and Telegram topics
 
 Set `DASH_TG_TOPICS=1` and reload to show **Project rules**. Rules match a session's working directory in order; the first matching regular expression chooses its project label. Use the path preview before saving rule edits. The initial rules use generic examples for a service directory, dot-prefixed triage directory, temporary-volume prefix and Documents folder; replace them with patterns appropriate to your own paths. Project rules and stored session paths are local data.

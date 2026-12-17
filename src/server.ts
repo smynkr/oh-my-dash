@@ -20,6 +20,7 @@ import { createAutopilotDialogs, autopilotDialogHookResponse, type AskHookRegist
 import { createSnapshotter, snapshotSettings } from "./snapshot.ts";
 import { APPROVAL_ID, APPROVAL_RESOLVE_GRACE_MS, createApprovals, type Approval, type ApprovalStore } from "./approvals.ts";
 import { createAudit } from "./audit.ts";
+import { parseOtelUsage } from "./usage.ts";
 
 export const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 // DASH_ROOT lets a `bun build --compile` binary (where import.meta.dir is virtual) find public/ and node_modules/.
@@ -223,6 +224,8 @@ export function createDashServer(options: ServerOptions = {}) {
   let malformed = 0;
   let rejected = 0;
   let ingestFailed = 0;
+  // Usage receiver (docs/spec/design-usage-cost.md 4.6): one counter per answer past the gate, and per record.
+  const usage = { requests:0, stored:0, refused:0, invalid:0, failed:0, records:0, repeats:0, skipped:0, pruned:0, lastAt:null as number | null };
   const lastRemoteLiveness = new Map<string, number>();
   const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
@@ -242,7 +245,9 @@ export function createDashServer(options: ServerOptions = {}) {
   const emitSession = (dto: SessionDTO, force = false) => {
     const session = withCapabilities(dto);
     const { actions, delivery } = session.capabilities;
-    const semantic = JSON.stringify({ ...dto, capabilities: { actions, delivery }, approvals: session.approvals?.map(approval => approval.id) });
+    // Usage is display-only: a usage change alone is never a session change (it is sent with force instead).
+    const { usage: _usage, ...compared } = dto;
+    const semantic = JSON.stringify({ ...compared, capabilities: { actions, delivery }, approvals: session.approvals?.map(approval => approval.id) });
     if (!force && lastDto.get(dto.key) === semantic) return false;
     lastDto.set(dto.key, semantic);
     const serialized = JSON.stringify(session);
@@ -572,6 +577,8 @@ export function createDashServer(options: ServerOptions = {}) {
         }
       }
     } catch (error) { reportError("agy liveness", error); }
+    try { usage.pruned += db.pruneUsage(now()); }
+    catch (error) { reportError("usage prune", error); }
     snapshots.maybeRun();
   }
   const backfillAttempted = new Set<string>();
@@ -602,6 +609,36 @@ export function createDashServer(options: ServerOptions = {}) {
     if (!allowed) {
       if (ingestPath) { rejected++; return ack(); }
       return json({ error: "forbidden" }, 403);
+    }
+    if (request.method === "POST" && path === "/ingest/otel/v1/logs") {
+      // Display-only usage: never the reducer, send(), Telegram, replies or autopilot. The body is never logged or echoed.
+      usage.requests++;
+      const receivedAt = now();
+      const header = request.headers.get("X-Dash-Host");
+      const label = (header || localHost()).split(".")[0];
+      const bound = listener === "tailnet" ? peers.get(peer) : "*";
+      if ((header && !hostLabel(label)) || (bound !== "*" && header !== bound)) { usage.refused++; return json({ error: "forbidden" }, 403); }
+      const encoding = request.headers.get("content-encoding");
+      if (!jsonContentType(request.headers.get("content-type")) || (encoding !== null && encoding.trim().toLowerCase() !== "identity")) {
+        usage.invalid++; return json({ error: "unsupported media type" }, 415);
+      }
+      const parsed = parseOtelUsage(await boundedJson(request));
+      if (!parsed.ok) { usage.invalid++; return json({ error: "invalid" }, 400); }
+      try {
+        const result = db.storeUsage(parsed.records.map(record => ({ ...record, sessionKey: `${label}|claude|${record.sessionId}` })), receivedAt);
+        usage.records += result.counted; usage.repeats += result.repeats; usage.skipped += parsed.skipped;
+        usage.stored++; usage.lastAt = receivedAt;
+        // Console only: never send(), so Telegram, replies and autopilot never see a usage change.
+        for (const key of result.touched) {
+          try { const dto = db.getSession(key); if (dto) emitSession(dto, true); }
+          catch (error) { reportError("usage emit", error); }
+        }
+        return ack();
+      } catch (error) {
+        usage.failed++;
+        reportError("usage store", error);
+        return json({ error: "unavailable" }, 503);
+      }
     }
     const projectRulesRoute = path === "/api/projects/rules";
     const projectPreviewRoute = path === "/api/projects/preview";
@@ -1045,7 +1082,7 @@ export function createDashServer(options: ServerOptions = {}) {
       return ack();
     }
     if (request.method === "GET" && path === "/healthz") try { return json({ ok:true,sessions:db.countSessions(),rejected,
-      malformed,ingestFailed,errors:errorCounts(),snapshot:snapshots.status(),
+      malformed,ingestFailed,usage,errors:errorCounts(),snapshot:snapshots.status(),
       uptimeSec:Math.floor((now()-started)/1000),tailnetPort:tailnetServer?.port ?? null,
       remoteHosts:Object.fromEntries([...lastRemoteLiveness].map(([h,ts]) => [h,Math.floor((now()-ts)/1000)])),
       telegram:telegram?.health() ?? { state:"disabled",mode:"input",paired:false,queued:0,sent:0,dropped:0 },
@@ -1060,7 +1097,7 @@ export function createDashServer(options: ServerOptions = {}) {
     catch (error) {
       // Health reads the database. When that fails, answer with the counters instead of an empty 500.
       reportError("health", error);
-      return json({ ok:false,rejected,malformed,ingestFailed,errors:errorCounts(),
+      return json({ ok:false,rejected,malformed,ingestFailed,usage,errors:errorCounts(),
         uptimeSec:Math.floor((now()-started)/1000) }, 503);
     }
     if (request.method === "GET" && consolePreferencesRoute) {

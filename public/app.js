@@ -1515,6 +1515,46 @@
     return article;
   }
 
+  // Usage (docs/spec/design-usage-cost.md 4.6): tokens and Claude Code's cost estimate. textContent only.
+  const usageTokenText = count => {
+    const value = Number(count) || 0;
+    const units = [[1e9, 'B'], [1e6, 'M'], [1e3, 'k']];
+    for (let i = 0; i < units.length; i++) {
+      const [size, suffix] = units[i];
+      if (value < size) continue;
+      const scaled = value / size, shown = scaled >= 100 ? Math.round(scaled) : Number(scaled.toFixed(1));
+      // 999,950 rounds to 1000k: show it in the next unit up instead (1M).
+      if (shown >= 1000 && i > 0) return `${Number((value / units[i - 1][0]).toFixed(1))}${units[i - 1][1]}`;
+      return `${shown}${suffix}`;
+    }
+    return String(value);
+  };
+  const usageTokens = u => (Number(u.inputTokens) || 0) + (Number(u.outputTokens) || 0) + (Number(u.cacheReadTokens) || 0) + (Number(u.cacheCreationTokens) || 0);
+  const usageCostText = micros => { const value = Number(micros) || 0; return value <= 0 ? '' : value < 10_000 ? '≈ <$0.01' : `≈ $${(value / 1e6).toFixed(2)}`; };
+  const usageText = u => { const cost = usageCostText(u.costMicros); return `${usageTokenText(usageTokens(u))} tok${cost ? ` · ${cost}` : ''}`; };
+  const usageNote = "Claude Code's own estimate. On a subscription this is the API-equivalent cost, not a bill. Counts only what reached the hub, so it can be low after the hub or network was down.";
+  const usageFigures = u => `${u.requests} requests · input ${u.inputTokens} · output ${u.outputTokens} · cache read ${u.cacheReadTokens} · cache write ${u.cacheCreationTokens}`;
+  function appendUsagePill(badges, s) {
+    const u = s && s.usage; if (!u || typeof u !== 'object') return;
+    const pill = el('span', 'pill usage-pill', usageText(u));
+    pill.title = `${usageFigures(u)}\n${usageNote}`;
+    badges.append(pill);
+  }
+  function renderUsageDetails(s, key) {
+    const u = s && s.usage; if (!u || typeof u !== 'object' || !Array.isArray(u.models)) return null;
+    const details = el('details', 'usage-details'); details.open = state.expanded.has(`${key}:usage`);
+    details.addEventListener('toggle', () => details.open ? state.expanded.add(`${key}:usage`) : state.expanded.delete(`${key}:usage`));
+    details.append(el('summary', '', `Usage: ${usageText(u)}`));
+    const list = el('ul', 'usage-models');
+    for (const m of u.models) {
+      const item = el('li', 'usage-model');
+      item.append(el('strong', '', m.model), el('span', '', ` ${usageText(m)} · ${usageFigures(m)}`));
+      list.append(item);
+    }
+    details.append(list, el('p', 'muted usage-note', usageNote));
+    return details;
+  }
+  // End usage helpers.
   function renderCard(s, reading = s, historical = false) {
     const key = responseKey(s), responses = responsesOf(reading), status = statusOf(s);
     const card = el('article', `session-card status-${status}`); card.dataset.key = key;
@@ -1528,6 +1568,7 @@
     appendPill(badges,'host-pill',byId(s,'host') || 'local'); appendPill(badges,`harness-pill ${byId(s,'harness')}`,harnessShortLabel(byId(s,'harness')));
     appendPill(badges, 'account-pill', byId(s,'accountAlias') || 'Unassigned account');
     if (byId(s,'sessionKind','session_kind') === 'bg') appendPill(badges,'kind-pill','bg');
+    appendUsagePill(badges, s);
     header.append(badges); card.append(header);
     const meta = el('div','card-meta'), resolvedProject = byId(s,'project');
     const projectLabel = resolvedProject === undefined || resolvedProject === null ? (byId(s,'cwd') || '').split('/').filter(Boolean).pop() || 'Project unknown' : String(resolvedProject) || 'Project unknown';
@@ -1552,6 +1593,7 @@
     }
     meta.append(metaLeft, el('span','activity-time',relative(byId(s,'lastActivity','last_activity')))); card.append(meta);
     card.append(renderIdentity(s, key));
+    const usageDetails = renderUsageDetails(s, key); if (usageDetails) card.append(usageDetails);
     if (status === 'needs_input') {
       const box = el('div','needs-box');
       box.append(el('strong','',`${historical ? 'Current request: ' : ''}${byId(s,'needsReason','needs_reason') === 'permission' ? 'Permission requested' : 'Waiting for your input'}`));

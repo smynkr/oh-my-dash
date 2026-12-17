@@ -17,6 +17,7 @@ type Args = {
   approvalHelper: string; approvalTimeoutMs: number;
   remoteQuestions: boolean; remoteApprovals: boolean; autopilotDialogs: boolean; autopilotFence: boolean;
   noReply: boolean; dryRun: boolean; uninstall: boolean;
+  usage: boolean; hostGiven: boolean;
 };
 
 export function parseArgs(argv: string[]): Args {
@@ -40,11 +41,14 @@ export function parseArgs(argv: string[]): Args {
     noReply: false,
     dryRun: false,
     uninstall: false,
+    usage: false,
+    hostGiven: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === "--dry-run") result.dryRun = true;
     else if (flag === "--uninstall") result.uninstall = true;
+    else if (flag === "--usage") result.usage = true;
     else if (flag === "--no-reply") result.noReply = true;
     else if (flag === "--remote-questions") result.remoteQuestions = true;
     else if (flag === "--remote-approvals") result.remoteApprovals = true;
@@ -57,7 +61,10 @@ export function parseArgs(argv: string[]): Args {
       if (!value || value.startsWith("--")) throw new Error(`${flag} requires a value`);
       if (flag === "--settings") result.settings = value;
       if (flag === "--url") result.url = value;
-      if (flag === "--host") result.host = value.split(".")[0];
+      if (flag === "--host") {
+        result.host = value.split(".")[0];
+        result.hostGiven = true;
+      }
       if (flag === "--reply-base") result.replyBase = value;
       if (flag === "--reply-script") result.replyScript = value;
       if (flag === "--question-helper") result.questionHelper = value;
@@ -141,12 +148,110 @@ function dashGroups(options: Pick<Args, "url" | "host" | "replyBase" | "replyScr
   });
 }
 
-export function mergeSettings(input: unknown, options: Pick<Args, "url" | "host" | "replyBase" | "replyScript" | "noReply" |
+// --usage points Claude Code's telemetry log exporter at the hub (docs/spec/design-usage-cost.md, 4.1 and 4.7).
+// Only these five variables are ever written, and none of the content switches (OTEL_LOG_USER_PROMPTS and the rest).
+const USAGE_FIXED_ENV: Record<string, string> = {
+  CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+  OTEL_LOGS_EXPORTER: "otlp",
+  OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/json",
+};
+const USAGE_ENDPOINT = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT";
+const USAGE_HEADERS = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+const USAGE_PATH = "/ingest/otel/v1/logs";
+const USAGE_NAMES = [...Object.keys(USAGE_FIXED_ENV), USAGE_ENDPOINT, USAGE_HEADERS];
+// Generic exporter settings apply to every signal, logs included, so their presence means telemetry already goes elsewhere.
+const USAGE_GENERIC_ENV = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS"];
+
+// A value dash wrote: the fixed value, a hub logs path with no query or fragment, or a host header.
+function isDashUsageValue(name: string, value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  if (name === USAGE_ENDPOINT) {
+    if (value.includes("?") || value.includes("#")) return false;
+    try { return new URL(value).pathname === USAGE_PATH; } catch { return false; }
+  }
+  if (name === USAGE_HEADERS) return /^X-Dash-Host=[A-Za-z0-9_-]{1,64}$/.test(value);
+  return value === USAGE_FIXED_ENV[name];
+}
+
+// The endpoint is dash's when it is the hub logs path on the origin of --url, or on another origin together with dash's
+// host header (an earlier hub address on a remote machine). A collector elsewhere that uses the same path is never claimed.
+function ownsUsageEndpoint(env: Record<string, unknown>, url: string): boolean {
+  if (!Object.hasOwn(env, USAGE_ENDPOINT) || !isDashUsageValue(USAGE_ENDPOINT, env[USAGE_ENDPOINT])) return false;
+  if (new URL(env[USAGE_ENDPOINT] as string).origin === new URL(url).origin) return true;
+  return Object.hasOwn(env, USAGE_HEADERS) && isDashUsageValue(USAGE_HEADERS, env[USAGE_HEADERS]);
+}
+
+// Install with --usage: refuse when telemetry is already configured for another destination, set, keep or replace each
+// variable, and throw on any value dash did not write. Every check runs before the first change, and the caller's clone
+// is discarded when this throws, so nothing is written. Without --usage (and with --uninstall): remove dash's values,
+// but only when the endpoint is dash's, so telemetry that points elsewhere is never touched.
+function mergeUsageEnv(doc: Record<string, unknown>, options: Pick<Args, "url" | "host" | "hostGiven" | "usage" | "uninstall">): void {
+  const install = options.usage && !options.uninstall;
+  if (doc.env === undefined) {
+    if (!install) return;
+    doc.env = {};
+  }
+  if (doc.env === null || typeof doc.env !== "object" || Array.isArray(doc.env)) {
+    if (install) throw new Error("settings env must be an object");
+    return;
+  }
+  const env = doc.env as Record<string, unknown>;
+  if (install) {
+    // Telemetry already on for another destination: any of the fixed variables without dash's logs endpoint.
+    const endpointIsDash = ownsUsageEndpoint(env, options.url);
+    const configured = Object.keys(USAGE_FIXED_ENV).find((name) => Object.hasOwn(env, name));
+    if (!endpointIsDash && configured !== undefined)
+      throw new Error(`Refusing to change Claude telemetry settings: telemetry is already configured (${configured} is set without dash's logs endpoint). Remove the existing telemetry settings, or run without --usage.`);
+    for (const name of USAGE_GENERIC_ENV) {
+      if (Object.hasOwn(env, name))
+        throw new Error(`Refusing to change Claude telemetry settings: ${name} is set, so telemetry is already configured for another destination. Remove it, or run without --usage.`);
+    }
+    const wanted: Record<string, string | undefined> = {
+      ...USAGE_FIXED_ENV,
+      [USAGE_ENDPOINT]: `${new URL(options.url).origin}${USAGE_PATH}`,
+      [USAGE_HEADERS]: options.hostGiven ? `X-Dash-Host=${options.host}` : undefined,
+    };
+    for (const name of USAGE_NAMES) {
+      const desired = wanted[name];
+      if (!Object.hasOwn(env, name)) {
+        if (desired !== undefined) env[name] = desired;
+        continue;
+      }
+      const current = env[name];
+      if (current === desired) continue;
+      if (name === USAGE_ENDPOINT ? !endpointIsDash : !isDashUsageValue(name, current))
+        throw new Error(`Refusing to change Claude telemetry settings: ${name} is already set to another value. Remove it, or run without --usage.`);
+      if (desired === undefined) delete env[name];
+      else env[name] = desired;
+    }
+    return;
+  }
+  if (!ownsUsageEndpoint(env, options.url)) return;
+  delete env[USAGE_ENDPOINT];
+  if (Object.hasOwn(env, USAGE_HEADERS) && isDashUsageValue(USAGE_HEADERS, env[USAGE_HEADERS])) delete env[USAGE_HEADERS];
+  for (const [name, value] of Object.entries(USAGE_FIXED_ENV))
+    if (Object.hasOwn(env, name) && env[name] === value) delete env[name];
+  if (Object.keys(env).length === 0) delete doc.env;
+}
+
+// Dash-written telemetry variables in a settings document; the dry run reports this count the way it reports hooks.
+// Only an endpoint dash owns makes the fixed variables dash's, the same rule removal uses.
+function countUsageVariables(input: unknown, url: string): number {
+  const env = input && typeof input === "object" ? (input as Record<string, unknown>).env : undefined;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) return 0;
+  const record = env as Record<string, unknown>;
+  if (!ownsUsageEndpoint(record, url)) return 0;
+  return USAGE_NAMES.filter((name) => isDashUsageValue(name, record[name])).length;
+}
+
+export function mergeSettings(input: unknown, options: Pick<Args, "url" | "host" | "hostGiven" | "usage" | "replyBase" | "replyScript" | "noReply" |
   "remoteQuestions" | "autopilotDialogs" | "autopilotFence" | "questionTimeoutMs" | "questionHelper" |
   "remoteApprovals" | "approvalTimeoutMs" | "approvalHelper" |
   "autopilotDialogHelper" | "autopilotFenceHelper" | "python3" | "uninstall">): Record<string, unknown> {
   if (input === null || typeof input !== "object" || Array.isArray(input)) throw new Error("settings JSON must be an object");
   const doc = structuredClone(input) as Record<string, unknown>;
+  // Before the hooks: a settings file with no hooks returns early on uninstall, and its env must still be cleaned.
+  mergeUsageEnv(doc, options);
   if (doc.hooks === undefined) {
     if (options.uninstall) return doc;
     doc.hooks = {};
@@ -319,12 +424,13 @@ async function removeQuestionHelper(path: string): Promise<void> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
   if (current.includes(questionHelperMarker)) await unlink(path);
 }
-export async function updateSettings(args: Args): Promise<{ output: string; changed: boolean; backup?: string }> {
+export async function updateSettings(args: Args): Promise<{ output: string; changed: boolean; backup?: string; telemetry: { before: number; after: number } }> {
   const target = await realpath(args.settings);
   const originalStat = await stat(target);
   const original = await readFile(target, "utf8");
   const parsed = JSON.parse(original) as unknown;
   const merged = mergeSettings(parsed, args);
+  const telemetry = { before: countUsageVariables(parsed, args.url), after: countUsageVariables(merged, args.url) };
   const output = `${JSON.stringify(merged, null, 2)}\n`;
   JSON.parse(output);
   const changed = output !== `${JSON.stringify(parsed, null, 2)}\n`;
@@ -344,7 +450,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   if (removeCache && removeFenceHelper) cacheStale.add(dirname(args.autopilotFenceHelper)).add(dirname(args.replyScript));
   // The dialog helper can go while the fence stays. Its copy goes with it unless this run still wants one there.
   if (removeDialogHelper && !cacheWanted.has(dirname(args.autopilotDialogHelper))) cacheStale.add(dirname(args.autopilotDialogHelper));
-  if (args.dryRun) return { output, changed };
+  if (args.dryRun) return { output, changed, telemetry };
   if (!args.uninstall && args.remoteQuestions) await installQuestionHelper(args.questionHelper);
   if (!args.uninstall && args.remoteApprovals)
     await installManagedHelper(args.approvalHelper,approvalHelperSource,approvalHelperMarker,"Claude approval helper");
@@ -361,7 +467,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
     if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
     for (const directory of cacheStale)
       await removeManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker);
-    return { output, changed };
+    return { output, changed, telemetry };
   }
   const backup = await backupPath(target);
   await copyFile(target, backup);
@@ -381,7 +487,7 @@ export async function updateSettings(args: Args): Promise<{ output: string; chan
   if (removeFenceHelper) await removeManagedHelper(args.autopilotFenceHelper,autopilotFenceHelperSource,autopilotFenceHelperMarker);
   for (const directory of cacheStale)
     await removeManagedHelper(join(directory,"autopilot_fence_cache.py"),autopilotCacheSource,autopilotCacheMarker);
-  return { output, changed, backup };
+  return { output, changed, backup, telemetry };
 }
 
 if (import.meta.main) {
@@ -390,7 +496,10 @@ if (import.meta.main) {
     const result = await updateSettings(args);
     if (args.dryRun) {
       const count = result.output.match(/# dash-hook/g)?.length ?? 0;
-      console.log(`${args.uninstall ? "Would uninstall" : "Would install"}: ${count} dash hook entries; ${result.changed ? "settings would change" : "no change"}.`);
+      // The telemetry part appears when this run or the file involves dash's variables, so other dry runs read as before.
+      const telemetry = args.usage || result.telemetry.before + result.telemetry.after > 0
+        ? ` and ${result.telemetry.after} dash telemetry variables` : "";
+      console.log(`${args.uninstall ? "Would uninstall" : "Would install"}: ${count} dash hook entries${telemetry}; ${result.changed ? "settings would change" : "no change"}.`);
     } else if (result.changed) console.log(`${args.uninstall ? "Uninstalled" : "Installed"} dash hooks. Backup: ${result.backup}`);
     else console.log("Settings already up to date; no changes made.");
   } catch (error) {

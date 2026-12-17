@@ -458,3 +458,52 @@ test("an approval click rechecks after a reload before calling the request out o
     expect(unchecked.notices).toEqual(["Could not check this permission request. Try again."]);
   }
 });
+
+test("the usage pill and per-model listing render with textContent, omit a zero cost and floor tiny costs", () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const start = script.indexOf("  // Usage (docs/spec/design-usage-cost.md 4.6)");
+  const end = script.indexOf("  // End usage helpers.", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  type Node = { tag: string; className: string; textContent: string; title: string; open: boolean; children: Node[];
+    append: (...nodes: Node[]) => void; addEventListener: () => void };
+  const el = (tag: string, cls?: string, text?: string): Node => {
+    const node: Node = { tag, className: cls ?? "", textContent: text ?? "", title: "", open: false, children: [],
+      append: (...nodes) => { node.children.push(...nodes); }, addEventListener: () => {} };
+    return node;
+  };
+  const helpers = new Function("el", "state", `${script.slice(start, end)} return { usageText, appendUsagePill, renderUsageDetails };`)(
+    el, { expanded: new Set() }) as { usageText: (u: object) => string; appendUsagePill: (badges: Node, s: object) => void;
+      renderUsageDetails: (s: object, key: string) => Node | null };
+  const totals = (tokens: number, costMicros: number) => ({ requests: 2, inputTokens: tokens, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costMicros });
+  expect(helpers.usageText(totals(950, 0))).toBe("950 tok");
+  expect(helpers.usageText(totals(12_345, 1_234_567))).toBe("12.3k tok · ≈ $1.23");
+  expect(helpers.usageText(totals(412_000, 9_999))).toBe("412k tok · ≈ <$0.01");
+  expect(helpers.usageText(totals(1_200_000, 10_000))).toBe("1.2M tok · ≈ $0.01");
+  expect(helpers.usageText(totals(3_400_000_000, 0))).toBe("3.4B tok");
+  expect(helpers.usageText(totals(999_499, 0))).toBe("999k tok");
+  expect(helpers.usageText(totals(999_500, 0))).toBe("1M tok");
+  expect(helpers.usageText(totals(999_999_999, 0))).toBe("1B tok");
+  expect(helpers.usageText({ requests: 1, inputTokens: 100, outputTokens: 200, cacheReadTokens: 300, cacheCreationTokens: 400, costMicros: 0 })).toBe("1k tok");
+
+  const none = el("div");
+  helpers.appendUsagePill(none, { key: "k" });
+  expect(none.children).toHaveLength(0);
+  expect(helpers.renderUsageDetails({ key: "k" }, "k")).toBeNull();
+
+  const usage = { ...totals(5_000, 2_500_000), lastAt: 1, models: [
+    { model: "claude-test-model-b", ...totals(3_000, 2_000_000) }, { model: "claude-test-model", ...totals(2_000, 500_000) }] };
+  const badges = el("div");
+  helpers.appendUsagePill(badges, { usage });
+  expect(badges.children).toHaveLength(1);
+  expect(badges.children[0]!.className).toBe("pill usage-pill");
+  expect(badges.children[0]!.textContent).toBe("5k tok · ≈ $2.50");
+  expect(badges.children[0]!.title).toContain("2 requests · input 5000 · output 0 · cache read 0 · cache write 0");
+  expect(badges.children[0]!.title).toContain("Claude Code's own estimate. On a subscription this is the API-equivalent cost, not a bill. Counts only what reached the hub, so it can be low after the hub or network was down.");
+  const details = helpers.renderUsageDetails({ usage }, "k")!;
+  const items = details.children.find(child => child.className === "usage-models")!.children;
+  expect(items.map(item => item.children.map(part => part.textContent).join(""))).toEqual([
+    "claude-test-model-b 3k tok · ≈ $2.00 · 2 requests · input 3000 · output 0 · cache read 0 · cache write 0",
+    "claude-test-model 2k tok · ≈ $0.50 · 2 requests · input 2000 · output 0 · cache read 0 · cache write 0"]);
+  expect(script.slice(start, end)).not.toContain("innerHTML");
+});

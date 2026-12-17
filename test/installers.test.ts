@@ -413,6 +413,278 @@ describe("Claude hook installer", () => {
   });
 });
 
+describe("Claude usage telemetry (--usage)", () => {
+  const hub = "http://127.0.0.1:4777/ingest/claude";
+  const endpoint = "http://127.0.0.1:4777/ingest/otel/v1/logs";
+  const fixed = { CLAUDE_CODE_ENABLE_TELEMETRY: "1", OTEL_LOGS_EXPORTER: "otlp", OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/json" };
+  const withHost = (argv: string[] = []) => claudeArgs(["--settings", settings, "--url", hub, "--host", "synthetic-host", ...argv]);
+  const withoutHost = (argv: string[] = []) => claudeArgs(["--settings", settings, "--url", hub, ...argv]);
+  const readDoc = async () => JSON.parse(await readFile(settings, "utf8")) as Record<string, unknown>;
+  const envOf = async () => (await readDoc()).env as Record<string, unknown> | undefined;
+  const writeDoc = (value: unknown) => writeFile(settings, `${JSON.stringify(value, null, 2)}\n`);
+  const withEnv = (env: unknown) => ({ ...original, env });
+  const refusal = async (promise: Promise<unknown>): Promise<string> => {
+    try { await promise; } catch (error) { return error instanceof Error ? error.message : String(error); }
+    throw new Error("expected the installer to refuse");
+  };
+
+  test("--usage writes the five variables from --url and --host and leaves the rest of the document alone", async () => {
+    await updateSettings(withHost(["--usage"]));
+    const installed = await readDoc();
+    expect(installed.env).toEqual({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint, OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic-host" });
+    expect(installed.model).toBe(original.model);
+    expect(installed.permissions).toEqual(original.permissions);
+    expect(JSON.stringify(installed.hooks)).toContain("# dash-hook");
+  });
+
+  test("--usage takes the endpoint from the origin of --url and writes no header without an explicit --host", async () => {
+    await updateSettings(claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:5888/some/other/path", "--usage"]));
+    expect(await envOf()).toEqual({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:5888/ingest/otel/v1/logs" });
+  });
+
+  test("a second --usage run changes no bytes and makes no second backup", async () => {
+    await updateSettings(withHost(["--usage"]));
+    const first = await readFile(settings, "utf8");
+    expect((await updateSettings(withHost(["--usage"]))).changed).toBe(false);
+    expect(await readFile(settings, "utf8")).toBe(first);
+    expect(await backups()).toHaveLength(1);
+  });
+
+  test("--usage refuses, naming the variable and not its value, when one of the five holds another value", async () => {
+    const foreign: Array<[string, string]> = [
+      ["CLAUDE_CODE_ENABLE_TELEMETRY", "synthetic-off"],
+      ["OTEL_LOGS_EXPORTER", "synthetic-console"],
+      ["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "synthetic-grpc"],
+      ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://collector.synthetic.example/v1/logs"],
+      ["OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=synthetic-token"],
+    ];
+    for (const [name, value] of foreign) {
+      for (const run of [withHost, withoutHost]) {
+        await writeDoc(withEnv({ SYNTHETIC_KEEP: "synthetic-keep", [name]: value }));
+        const before = await readFile(settings, "utf8");
+        const message = await refusal(updateSettings(run(["--usage"])));
+        expect(message).toContain(name);
+        expect(message).not.toContain(value);
+        expect(await readFile(settings, "utf8")).toBe(before);
+        expect(await backups()).toHaveLength(0);
+      }
+    }
+  });
+
+  test("--usage refuses an endpoint that is not exactly the hub's logs path, with no query or fragment", async () => {
+    for (const value of ["http://127.0.0.1:4777/ingest/otel/v1/logs?synthetic=1", "http://127.0.0.1:4777/ingest/otel/v1/logs#synthetic", "http://127.0.0.1:4777/ingest/otel/v1/logs/", "not a url"]) {
+      await writeDoc(withEnv({ OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: value }));
+      const before = await readFile(settings, "utf8");
+      const message = await refusal(updateSettings(withHost(["--usage"])));
+      expect(message).toContain("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+      expect(message).not.toContain(value);
+      expect(await readFile(settings, "utf8")).toBe(before);
+    }
+    expect(await backups()).toHaveLength(0);
+  });
+
+  test("--usage replaces a dash-written endpoint when --url changes and a dash-written header when --host changes", async () => {
+    await updateSettings(withHost(["--usage"]));
+    await updateSettings(claudeArgs(["--settings", settings, "--url", "http://127.0.0.1:5888/ingest/claude", "--host", "other-host", "--usage"]));
+    expect(await envOf()).toEqual({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:5888/ingest/otel/v1/logs", OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=other-host" });
+  });
+
+  test("a collector on another origin that uses the hub's logs path is never claimed: refused, kept and not counted", async () => {
+    const elsewhere = "https://collector.synthetic.example/ingest/otel/v1/logs";
+    for (const env of [{ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: elsewhere }, { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: elsewhere }]) {
+      for (const run of [withHost, withoutHost]) {
+        await writeDoc(withEnv(env));
+        const before = await readFile(settings, "utf8");
+        const message = await refusal(updateSettings(run(["--usage"])));
+        expect(message).toContain("Refusing to change Claude telemetry settings");
+        expect(message).not.toContain(elsewhere);
+        expect(await readFile(settings, "utf8")).toBe(before);
+      }
+      for (const argv of [[], ["--uninstall"]]) {
+        await writeDoc(withEnv(env));
+        expect((await updateSettings(withoutHost([...argv, "--dry-run"]))).telemetry).toEqual({ before: 0, after: 0 });
+        await updateSettings(withoutHost(argv));
+        expect(await envOf()).toEqual(env);
+      }
+    }
+    expect(await backups()).toHaveLength(2);
+  });
+
+  test("an earlier hub address with dash's host header is still dash's: replaced by --usage, removed by a plain --uninstall", async () => {
+    const earlier = { ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "https://old-hub.synthetic.example/ingest/otel/v1/logs", OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic-host" };
+    await writeDoc(withEnv({ SYNTHETIC_KEEP: "synthetic-keep", ...earlier }));
+    await updateSettings(withHost(["--usage"]));
+    expect(await envOf()).toEqual({ SYNTHETIC_KEEP: "synthetic-keep", ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint, OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic-host" });
+    await writeDoc(withEnv({ SYNTHETIC_KEEP: "synthetic-keep", ...earlier }));
+    expect((await updateSettings(claudeArgs(["--settings", settings, "--uninstall", "--dry-run"]))).telemetry).toEqual({ before: 5, after: 0 });
+    await updateSettings(claudeArgs(["--settings", settings, "--uninstall"]));
+    expect(await envOf()).toEqual({ SYNTHETIC_KEEP: "synthetic-keep" });
+  });
+
+  test("the dry run counts no telemetry variables when another tool's telemetry is configured", async () => {
+    await writeDoc(withEnv({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "https://collector.synthetic.example/v1/logs" }));
+    for (const argv of [["--dry-run"], ["--uninstall", "--dry-run"]])
+      expect((await updateSettings(withoutHost(argv))).telemetry).toEqual({ before: 0, after: 0 });
+  });
+
+  test("--usage without --host removes a dash-written header and keeps the rest", async () => {
+    await updateSettings(withHost(["--usage"]));
+    await updateSettings(withoutHost(["--usage"]));
+    expect(await envOf()).toEqual({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint });
+  });
+
+  test("a run without --usage removes only dash's values and keeps variables the user changed", async () => {
+    await writeDoc(withEnv({ SYNTHETIC_FIRST: "synthetic-first", SYNTHETIC_SECOND: "synthetic-second" }));
+    await updateSettings(withHost(["--usage"]));
+    const env = (await envOf())!;
+    await writeDoc({ ...(await readDoc()), env: { ...env, OTEL_LOGS_EXPORTER: "synthetic-console", OTEL_EXPORTER_OTLP_LOGS_HEADERS: "Authorization=synthetic-token" } });
+    await updateSettings(withHost([]));
+    const remaining = (await envOf())!;
+    expect(remaining).toEqual({ SYNTHETIC_FIRST: "synthetic-first", SYNTHETIC_SECOND: "synthetic-second", OTEL_LOGS_EXPORTER: "synthetic-console", OTEL_EXPORTER_OTLP_LOGS_HEADERS: "Authorization=synthetic-token" });
+    expect(Object.keys(remaining)).toEqual(["SYNTHETIC_FIRST", "SYNTHETIC_SECOND", "OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]);
+  });
+
+  test("--uninstall, with or without --usage, removes only dash's values and restores the hooks", async () => {
+    const others = { SYNTHETIC_FIRST: "synthetic-first" };
+    for (const flags of [[], ["--usage"]]) {
+      await writeDoc(withEnv(others));
+      await updateSettings(withHost(["--usage"]));
+      await updateSettings({ ...withHost(flags), uninstall: true });
+      expect(await readDoc()).toEqual({ ...original, env: others });
+    }
+  });
+
+  test("telemetry that points elsewhere is untouched by a run without --usage and by --uninstall", async () => {
+    const theirs = { CLAUDE_CODE_ENABLE_TELEMETRY: "1", OTEL_LOGS_EXPORTER: "otlp", OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/json", OTEL_EXPORTER_OTLP_LOGS_HEADERS: "Authorization=synthetic-token" };
+    for (const value of ["https://collector.synthetic.example/v1/logs", "http://127.0.0.1:4777/ingest/otel/v1/logs?synthetic=1", "http://127.0.0.1:4777/ingest/otel/v1/logs#synthetic", "http://127.0.0.1:4777/ingest/otel/v1/logs/", "not a url"]) {
+      const env = { ...theirs, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: value };
+      await writeDoc(withEnv(env));
+      await updateSettings(withHost([]));
+      expect(await envOf()).toEqual(env);
+      await updateSettings({ ...withHost([]), uninstall: true });
+      expect(await envOf()).toEqual(env);
+    }
+  });
+
+  test("a header that is not a dash host label is kept when dash removes its endpoint", async () => {
+    await updateSettings(withHost(["--usage"]));
+    await writeDoc({ ...(await readDoc()), env: { ...(await envOf()), OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic host" } });
+    await updateSettings(withHost([]));
+    expect(await envOf()).toEqual({ OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic host" });
+  });
+
+  test("other env entries are untouched and keep their order through install and removal", async () => {
+    const others = { ZZ_SYNTHETIC_FIRST: "synthetic-z", AA_SYNTHETIC_SECOND: "synthetic-a" };
+    await writeDoc(withEnv(others));
+    await updateSettings(withHost(["--usage"]));
+    expect(Object.keys((await envOf())!).slice(0, 2)).toEqual(["ZZ_SYNTHETIC_FIRST", "AA_SYNTHETIC_SECOND"]);
+    await updateSettings(withHost([]));
+    expect(await envOf()).toEqual(others);
+    expect(Object.keys((await envOf())!)).toEqual(["ZZ_SYNTHETIC_FIRST", "AA_SYNTHETIC_SECOND"]);
+  });
+
+  test("dash creates no env key, and removes one only when its removal empties it", async () => {
+    await updateSettings(withHost([]));
+    expect(await readDoc()).not.toHaveProperty("env");
+    await updateSettings(withHost(["--usage"]));
+    await updateSettings(withHost([]));
+    expect(await readDoc()).not.toHaveProperty("env");
+    await writeDoc(withEnv({}));
+    await updateSettings(withHost([]));
+    expect((await readDoc()).env).toEqual({});
+    await updateSettings(withHost(["--usage"]));
+    await updateSettings(withHost([]));
+    expect(await readDoc()).not.toHaveProperty("env");
+  });
+
+  test("a settings env that is not an object is refused by --usage and left alone without it", async () => {
+    await writeDoc(withEnv("synthetic-env-string"));
+    const before = await readFile(settings, "utf8");
+    expect(await refusal(updateSettings(withHost(["--usage"])))).toContain("settings env must be an object");
+    expect(await readFile(settings, "utf8")).toBe(before);
+    await updateSettings(withHost([]));
+    expect((await readDoc()).env).toBe("synthetic-env-string");
+  });
+
+  test("--usage refuses when telemetry is already on without dash's logs endpoint, and changes nothing", async () => {
+    // The user's own telemetry through the generic endpoint; --usage must not add a second destination.
+    await writeDoc(withEnv({ CLAUDE_CODE_ENABLE_TELEMETRY: "1", OTEL_LOGS_EXPORTER: "otlp", OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector.synthetic.example:4318" }));
+    const before = await readFile(settings, "utf8");
+    const message = await refusal(updateSettings(withHost(["--usage"])));
+    expect(message).toContain("CLAUDE_CODE_ENABLE_TELEMETRY");
+    expect(message).toContain("telemetry is already configured");
+    expect(message).not.toContain("collector.synthetic.example");
+    expect(await readFile(settings, "utf8")).toBe(before);
+    expect(await backups()).toHaveLength(0);
+  });
+
+  test("--usage refuses when any fixed variable is set without dash's logs endpoint, even to dash's own value", async () => {
+    for (const [name, value] of Object.entries(fixed)) {
+      for (const run of [withHost, withoutHost]) {
+        await writeDoc(withEnv({ [name]: value }));
+        const before = await readFile(settings, "utf8");
+        const message = await refusal(updateSettings(run(["--usage"])));
+        expect(message).toContain(name);
+        expect(message).not.toContain(value);
+        expect(await readFile(settings, "utf8")).toBe(before);
+      }
+    }
+    expect(await backups()).toHaveLength(0);
+  });
+
+  test("--usage refuses when a generic OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_HEADERS is set, alone, and changes nothing", async () => {
+    const generic: Array<[string, string]> = [
+      ["OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.synthetic.example:4318"],
+      ["OTEL_EXPORTER_OTLP_HEADERS", "Authorization=synthetic-token"],
+    ];
+    for (const [name, value] of generic) {
+      for (const run of [withHost, withoutHost]) {
+        await writeDoc(withEnv({ [name]: value }));
+        const before = await readFile(settings, "utf8");
+        const message = await refusal(updateSettings(run(["--usage"])));
+        expect(message).toContain(name);
+        expect(message).not.toContain(value);
+        expect(await readFile(settings, "utf8")).toBe(before);
+      }
+    }
+    expect(await backups()).toHaveLength(0);
+  });
+
+  test("a re-run after a dash install is accepted unchanged, and a generic exporter setting added later is refused", async () => {
+    await updateSettings(withHost(["--usage"]));
+    const installed = await readFile(settings, "utf8");
+    expect((await updateSettings(withHost(["--usage"]))).changed).toBe(false);
+    expect(await readFile(settings, "utf8")).toBe(installed);
+    expect(await backups()).toHaveLength(1);
+    await writeDoc({ ...(await readDoc()), env: { ...(await envOf()), OTEL_EXPORTER_OTLP_HEADERS: "Authorization=synthetic-token" } });
+    const before = await readFile(settings, "utf8");
+    expect(await refusal(updateSettings(withHost(["--usage"])))).toContain("OTEL_EXPORTER_OTLP_HEADERS");
+    expect(await readFile(settings, "utf8")).toBe(before);
+    expect(await backups()).toHaveLength(1);
+  });
+
+  test("--usage dry run reports the telemetry variables and writes nothing", async () => {
+    const before = await readFile(settings, "utf8");
+    const result = await updateSettings({ ...withHost(["--usage"]), dryRun: true });
+    expect(result.changed).toBe(true);
+    expect(result.telemetry).toEqual({ before: 0, after: 5 });
+    expect(JSON.parse(result.output).env).toEqual({ ...fixed, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint, OTEL_EXPORTER_OTLP_LOGS_HEADERS: "X-Dash-Host=synthetic-host" });
+    expect(await readFile(settings, "utf8")).toBe(before);
+    expect(await backups()).toHaveLength(0);
+  });
+
+  test("the installer's --usage dry run prints the telemetry count and leaves settings untouched", async () => {
+    const before = await readFile(settings, "utf8");
+    const proc = Bun.spawn([process.execPath, join(process.cwd(), "scripts/install-claude-hooks.ts"), "--settings", settings,
+      "--url", hub, "--host", "synthetic-host", "--usage", "--dry-run"], { env: { ...process.env, HOME: scratch }, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    expect(stdout).toContain("Would install: 10 dash hook entries and 5 dash telemetry variables; settings would change.");
+    expect(await readFile(settings, "utf8")).toBe(before);
+    expect(await backups()).toHaveLength(0);
+  });
+});
+
 describe("OMP extension installer", () => {
   test("install copies the extension and fence-cache dependency into a new target directory", async () => {
     const target = join(scratch, "nested", "extensions");
