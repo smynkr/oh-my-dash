@@ -139,7 +139,7 @@ export function createJudge(options: { bin?: string; dataDir?: string; maxConcur
     const dir = await mkdtemp(join(root, "j-"));
     let proc: Bun.Subprocess<"pipe", "ignore", "pipe"> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false, cancelled = false, usageLimit = false, usageStopped = false;
+    let timedOut = false, cancelled = false, usageLimit = false, usageStopped = false, exited = false;
     let usageStop: ReturnType<typeof setTimeout> | undefined;
     // codex runs in its own process group, so a timeout or close() also stops the commands it started.
     const killGroup = (signal: NodeJS.Signals) => {
@@ -164,12 +164,14 @@ export function createJudge(options: { bin?: string; dataDir?: string; maxConcur
         // A child that lingers past the usage line is stopped after a grace period, so it is not read as a timeout.
         if (usageLimit) return;
         usageLimit = true;
-        usageStop = setTimeout(() => { usageStopped = true; stop(); }, USAGE_EXIT_GRACE_MS);
+        // A usage line read during the stderr drain only classifies the run: the child has already exited.
+        if (!exited) usageStop = setTimeout(() => { usageStopped = true; stop(); }, USAGE_EXIT_GRACE_MS);
       });
       timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
       // Never await stdin on its own: a child that stops reading must still hit the timeout path.
       (async () => { child.stdin.write(prompt); await child.stdin.end(); })().catch(() => { /* an early exit is classified below */ });
       const code = await child.exited;
+      exited = true;
       // The child has exited: neither stop can fire during the stderr drain and recast a finished run.
       clearTimeout(timer); clearTimeout(usageStop);
       // An orphaned grandchild can hold stderr open past the child's exit; stop reading after a short drain.

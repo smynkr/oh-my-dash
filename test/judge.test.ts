@@ -34,6 +34,7 @@ case "$mode" in
   usage-ok) printf '${USAGE_LINE}\\n' >&2; printf '{"choice":"B"}' > "$out" ;;
   usage-linger) printf '${USAGE_LINE}\\n' >&2; exec sleep 30 ;;
   usage-drain) if [ "$model" = gpt-6-luna ]; then sleep 4 & printf '${USAGE_LINE}\\n' >&2; sleep 1.5; printf '{"choice":"B"}' > "$out"; exit 0; fi; printf '{"choice":"R"}' > "$out" ;;
+  usage-late) if [ "$model" = gpt-6-luna ]; then (sleep 0.3; printf '${USAGE_LINE}\\n' >&2) & printf '{"choice":"B"}' > "$out"; exit 0; fi; printf '{"choice":"R"}' > "$out" ;;
   usage-term0) if [ "$model" = gpt-6-luna ]; then (trap '' TERM; exec sleep 31) & echo $! > "$F/gc"; printf '${USAGE_LINE}\\n' >&2; trap 'exit 0' TERM; sleep 30 & wait; exit 0; fi; printf '{"choice":"B"}' > "$out" ;;
   exit) printf 'stderr secret tokenaaaa:bbbb\\n' >&2; exit 3 ;;
   sleep) exec sleep 30 ;;
@@ -137,6 +138,14 @@ describe("judge runner", () => {
   // fire during the 1 s stderr drain if it were still armed.
   test("a child that exits 0 inside the usage grace keeps its result even when the grace ends during the stderr drain", async () => {
     mode("usage-drain");
+    expect(await make().judge<{ choice: string }>("p", SCHEMA, { timeoutMs: 15_000 })).toEqual({ choice: "B" });
+    expect(calls().map(c => c.model)).toEqual(["gpt-6-luna"]);
+    expect(judgeDirs()).toEqual([]);
+  }, 20_000);
+
+  // A leftover command prints the usage line 0.3 s after the child exits 0, so it is read during the stderr drain.
+  test("a usage line read only after a clean exit keeps the result and runs no fallback", async () => {
+    mode("usage-late");
     expect(await make().judge<{ choice: string }>("p", SCHEMA, { timeoutMs: 15_000 })).toEqual({ choice: "B" });
     expect(calls().map(c => c.model)).toEqual(["gpt-6-luna"]);
     expect(judgeDirs()).toEqual([]);
