@@ -51,7 +51,8 @@ function sessionUsage(rows: Row[]): SessionUsage | undefined {
     outputTokens: n(row.output_tokens), cacheReadTokens: n(row.cache_read_tokens), cacheCreationTokens: n(row.cache_creation_tokens),
     costMicros: n(row.cost_micros) }))
     .sort((a, b) => b.costMicros - a.costMicros || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
-  const total = (field: keyof UsageTotals) => models.reduce((sum, model) => sum + model[field], 0);
+  // Each model's total saturates at USAGE_TOTAL_MAX, so the session's sum saturates there too and stays an exact number.
+  const total = (field: keyof UsageTotals) => Math.min(models.reduce((sum, model) => sum + model[field], 0), USAGE_TOTAL_MAX);
   return { requests: total("requests"), inputTokens: total("inputTokens"), outputTokens: total("outputTokens"),
     cacheReadTokens: total("cacheReadTokens"), cacheCreationTokens: total("cacheCreationTokens"), costMicros: total("costMicros"),
     lastAt: Math.max(...rows.map(row => n(row.last_at))), models };

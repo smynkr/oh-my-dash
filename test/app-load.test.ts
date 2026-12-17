@@ -507,3 +507,180 @@ test("the usage pill and per-model listing render with textContent, omit a zero 
     "claude-test-model 2k tok · ≈ $0.50 · 2 requests · input 2000 · output 0 · cache read 0 · cache write 0"]);
   expect(script.slice(start, end)).not.toContain("innerHTML");
 });
+test("a reply fetch redraws a Feed card only when it changes what the card shows", async () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const slice = (from: string, to: string) => {
+    const start = script.indexOf(from), end = script.indexOf(to, start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    return script.slice(start, end);
+  };
+  const source = slice("  const capabilityReceiptAnchors = new WeakMap();", "  async function saveIdentity(") +
+    slice("  function deliverySnapshot(", "  function capabilityTime(") +
+    slice("  async function refreshReplyList(", "  function replySessions(");
+  const key = "host|claude|s1", card = { dataset: { key } };
+  type Session = { key: string; capabilities: Record<string, unknown> };
+  const state = { view: "sessions", repliesEnabled: true, sessions: [] as Session[], replyStates: new Map(), replyFetchVersion: new Map() };
+  let payload: Record<string, unknown> = {}, cardDrawn = true, scheduled = 0;
+  const patched: Session[] = [];
+  const app = new Function("state", "sessionsNode", "CSS", "performance", "responseKey", "fetch", "replyApiPath", "stopReplyRefresh",
+    "refreshReplyAvailability", "updateSelectiveReceipt", "patchSessionCard", "scheduleReplyRefresh",
+    `${source} return { recordCapabilityReceipt, recordSessionCard, refreshReplyList };`)(
+    state, { querySelector: (selector: string) => cardDrawn && selector === `[data-key="${key}"]` ? card : null },
+    { escape: (value: string) => value }, { now: () => 0 }, (session: Session) => session.key,
+    async () => ({ ok: true, status: 200, json: async () => payload }), () => "/replies", () => {}, async () => {}, () => {},
+    // patchSessionCard redraws through renderCard, which records the card it drew.
+    (session: Session) => { patched.push(session); app.recordSessionCard(card, session, key); },
+    () => { scheduled++; },
+  ) as {
+    recordCapabilityReceipt: (capabilities: unknown) => void;
+    recordSessionCard: (card: unknown, session: Session, key: string) => void;
+    refreshReplyList: (key: string) => Promise<void>;
+  };
+  const report = (evaluatedAt: number, delivery: Record<string, unknown> = { status: "unknown", reason: "No observation yet." },
+    message: Record<string, unknown> = { status: "supported", reason: "Queue is open." }) =>
+    ({ evaluatedAt, actions: { message }, delivery });
+  const fetchReplies = async (replies: unknown[], capabilities: Record<string, unknown>) => {
+    payload = { replies, capabilities };
+    await app.refreshReplyList(key);
+  };
+  const drawn: Session = { key, capabilities: report(1_000) };
+  app.recordCapabilityReceipt(drawn.capabilities);
+  state.sessions = [drawn];
+  app.recordSessionCard(card, drawn, key);
+
+  // Entering the Feed fetches every card's replies. A report that differs only in the hub's evaluation time changes nothing shown.
+  await fetchReplies([], report(2_000));
+  expect(patched).toEqual([]);
+  expect(state.sessions[0]).not.toBe(drawn);
+  expect(state.sessions[0].capabilities.evaluatedAt).toBe(2_000);
+  // The next fetch is judged against that newer session, not the one first drawn.
+  await fetchReplies([], report(3_000));
+  expect(patched).toEqual([]);
+  // A new reply redraws the card; the same reply fetched again does not.
+  const queued = [{ id: 1, state: "queued", source: "dash" }];
+  await fetchReplies(queued, report(4_000));
+  expect(patched).toEqual([state.sessions[0]]);
+  await fetchReplies(queued, report(5_000));
+  expect(patched.length).toBe(1);
+  // A changed capability redraws.
+  await fetchReplies(queued, report(6_000, undefined, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(2);
+  // The evaluation time is left out, but not the delivery status it decides: a live observation redraws, the same one
+  // again does not, and that observation past its expiry redraws to show it as unknown.
+  const observed = { status: "observed", reason: "Hook seen.", observedAt: 6_500, expiresAt: 9_000, protocol: "agy-commit" };
+  await fetchReplies(queued, report(7_000, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(3);
+  await fetchReplies(queued, report(8_000, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(3);
+  await fetchReplies(queued, report(9_500, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(4);
+  // No drawn card, another view, or a card drawn from a session that has since been replaced: patch as before.
+  cardDrawn = false;
+  await fetchReplies(queued, report(10_000, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(5);
+  cardDrawn = true;
+  state.view = "console";
+  await fetchReplies(queued, report(11_000, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(6);
+  state.view = "sessions";
+  state.sessions = [{ ...state.sessions[0] }];
+  await fetchReplies(queued, report(12_000, observed, { status: "unavailable", reason: "Session ended." }));
+  expect(patched.length).toBe(7);
+  // Skipping a redraw never stops the refresh loop that follows pending replies.
+  expect(scheduled).toBe(11);
+});
+test("patching a Feed card keeps its place without a page-wide search per card or a forced layout", () => {
+  const script = readFileSync(join(import.meta.dir, "../public/app.js"), "utf8");
+  const start = script.indexOf("  function patchSessionCard(");
+  const end = script.indexOf("  function updateCounts(", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  type Scroller = { scrollTop: number; scrollLeft: number; writes: string[] };
+  type Card = { dataset: { key: string }; parentNode: unknown; nextElementSibling: Card | null; rows: string; scrollers: Scroller[];
+    style: { setProperty: (name: string, value: string) => void; getPropertyValue: (name: string) => string };
+    querySelectorAll: () => Scroller[]; replaceWith: (other: Card) => void; remove: () => void };
+  const container = {
+    kids: [] as Card[], queries: 0, moves: 0,
+    get children() { return this.kids; },
+    querySelector(selector: string) {
+      this.queries++;
+      return this.kids.find(card => selector === `[data-key="${card.dataset.key}"]`) || null;
+    },
+    insertBefore(node: Card, ref: Card | null) {
+      this.moves++;
+      if (node.parentNode === this) this.kids.splice(this.kids.indexOf(node), 1);
+      this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, node);
+      node.parentNode = this;
+    },
+  };
+  const order = () => container.kids.map(card => card.dataset.key).join(",");
+  // A scroll write records the page order at that moment, to show it happens once the card is in its final place.
+  const scroller = (top = 0, left = 0): Scroller => {
+    const position = { top, left }, writes: string[] = [];
+    return {
+      writes,
+      get scrollTop() { return position.top; }, set scrollTop(value) { writes.push(`top ${value} at ${order()}`); position.top = value; },
+      get scrollLeft() { return position.left; }, set scrollLeft(value) { writes.push(`left ${value} at ${order()}`); position.left = value; },
+    };
+  };
+  const card = (key: string, scrollers = [scroller(), scroller()], rows = ""): Card => {
+    const made: Card = {
+      dataset: { key }, parentNode: null, rows, scrollers,
+      get nextElementSibling() { return made.parentNode === container ? container.kids[container.kids.indexOf(made) + 1] || null : null; },
+      style: { setProperty: (_name, value) => { made.rows = value; }, getPropertyValue: () => made.rows },
+      querySelectorAll: () => scrollers,
+      replaceWith(other) { container.kids[container.kids.indexOf(made)] = other; other.parentNode = container; made.parentNode = null; },
+      remove() { container.kids.splice(container.kids.indexOf(made), 1); made.parentNode = null; },
+    };
+    return made;
+  };
+  let visible: string[] = [];
+  const page = { hidden: false, value: "" };
+  // No sizeSessionCards is passed in: a synchronous size read would throw here.
+  const patch = new Function("responseKey", "state", "renderTimeline", "renderConsole", "updateCounts", "cardSizes", "visibleSessions",
+    "sessionsNode", "focusSnapshot", "renderCard", "restoreCardFocus", "$", "CSS", "byId", "nameOf",
+    `${script.slice(start, end)} return patchSessionCard;`)(
+    (session: { key: string }) => session.key, { timeline: [], view: "sessions" }, () => {}, () => {}, () => {}, { unobserve: () => {} },
+    () => visible.map(key => ({ key })), container, () => null, (session: { key: string }) => card(session.key), () => {}, () => page,
+    { escape: (value: string) => value }, () => undefined, () => "",
+  ) as (dto: { key: string }, prior: unknown) => void;
+  const draw = (keys: string[]) => {
+    container.kids = keys.map(key => card(key, [scroller(), scroller(40, 0)], "120"));
+    for (const drawn of container.kids) drawn.parentNode = container;
+    container.queries = 0; container.moves = 0;
+  };
+
+  // Unchanged position: replaced in place with one lookup, no move, its row size kept, and only the scrolled offset written.
+  draw(["a", "b", "c"]); visible = ["a", "b", "c"];
+  const before = container.kids[1];
+  patch({ key: "b" }, null);
+  expect(order()).toBe("a,b,c");
+  const replaced = container.kids[1];
+  expect(replaced).not.toBe(before);
+  expect(container.queries).toBe(1);
+  expect(container.moves).toBe(0);
+  expect(replaced.rows).toBe("120");
+  expect(replaced.scrollers[0].writes).toEqual([]);
+  expect(replaced.scrollers[1].writes).toEqual(["top 40 at a,b,c"]);
+  // A new sort position: moved once, and the scroll offset restored after the move.
+  draw(["a", "b", "c"]); visible = ["b", "a", "c"];
+  patch({ key: "b" }, null);
+  expect(order()).toBe("b,a,c");
+  expect(container.queries).toBe(1);
+  expect(container.moves).toBe(1);
+  expect(container.kids[0].scrollers[1].writes).toEqual(["top 40 at b,a,c"]);
+  // A card not drawn yet goes before the next drawn card, or last.
+  draw(["a", "b", "c"]); visible = ["a", "d", "b", "c"];
+  patch({ key: "d" }, null);
+  expect(order()).toBe("a,d,b,c");
+  visible = ["a", "d", "b", "c", "e"];
+  patch({ key: "e" }, null);
+  expect(order()).toBe("a,d,b,c,e");
+  expect(container.kids[4].scrollers.flatMap(item => item.writes)).toEqual([]);
+  // Hundreds of later cards still cost one lookup, not one page search each.
+  draw(Array.from({ length: 300 }, (_, i) => `k${i}`)); visible = container.kids.map(drawn => drawn.dataset.key);
+  patch({ key: "k0" }, null);
+  expect(container.queries).toBe(1);
+  expect(container.moves).toBe(0);
+});

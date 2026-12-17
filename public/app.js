@@ -610,6 +610,24 @@
     }
     return { status, reason, observedAt: delivery.observedAt, expiresAt: delivery.expiresAt, protocol: delivery.protocol };
   }
+  // What a reply fetch can change on a Feed card: its replies, its capability report (less the hub's evaluation time,
+  // which changes on every fetch) and the delivery status that time decides. renderCard records these with the session
+  // it drew, so a fetch that changes none of them leaves the card alone (see refreshReplyList).
+  const sessionCardRenders = new WeakMap();
+  function replyCardSignature(session, key) {
+    const { evaluatedAt, ...capabilities } = session?.capabilities || {};
+    return JSON.stringify([state.replyStates.get(key) || [], capabilities, deliverySnapshot(session)]);
+  }
+  function recordSessionCard(card, session, key) {
+    sessionCardRenders.set(card, { session, signature: replyCardSignature(session, key) });
+  }
+  function sessionCardCurrent(key, renderedFrom, session) {
+    if (state.view !== 'sessions') return false;
+    const card = sessionsNode.querySelector(`[data-key="${CSS.escape(key)}"]`), rendered = card && sessionCardRenders.get(card);
+    if (!rendered || rendered.session !== renderedFrom || rendered.signature !== replyCardSignature(session, key)) return false;
+    rendered.session = session;
+    return true;
+  }
   function capabilityTime(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return '';
     const date = new Date(value);
@@ -781,11 +799,13 @@
       state.replyStates.set(key, Array.isArray(payload?.replies) ? payload.replies : []);
       updateSelectiveReceipt(key);
       let session = state.sessions.find(item => responseKey(item) === key);
+      const renderedFrom = session;
       if (session && session === requestedSession && payload?.capabilities && typeof payload.capabilities === 'object' && !Array.isArray(payload.capabilities)) {
         const index = state.sessions.findIndex(item => responseKey(item) === key);
         if (index >= 0) { session = { ...session, capabilities: payload.capabilities }; state.sessions[index] = session; }
       }
-      if (session) patchSessionCard(session, session);
+      // Entering the Feed fetches every visible card's replies; redrawing cards whose fetch changed nothing froze the page.
+      if (session && !sessionCardCurrent(key, renderedFrom, session)) patchSessionCard(session, session);
       scheduleReplyRefresh(key);
     } catch { scheduleReplyRefresh(key); }
   }
@@ -1646,6 +1666,7 @@
       if (replyControls) card.append(replyControls);
     }
     if (state.view === 'sessions') cardSizes.observe(card, { box: 'border-box' });
+    if (reading === s && !historical) recordSessionCard(card, s, key);
     return card;
   }
 
@@ -3085,16 +3106,20 @@
     if (!visibleSessions().some(s=>responseKey(s)===key)) { old?.remove(); $('#sessions-empty').hidden=sessionsNode.children.length>0; $('#sessions-empty-actions').hidden=sessionsNode.children.length>0 || !$('#session-search').value.trim(); updateCounts(); return; }
     const focus = focusSnapshot(old);
     const replacement=renderCard(dto);
-    if (old) replacement.style.setProperty('--session-rows', old.style.getPropertyValue('--session-rows'));
-    if (old) {
-      const oldScroll=[...old.querySelectorAll('.response,.needs-text,pre')].map(node=>[node.scrollTop,node.scrollLeft]);
-      old.replaceWith(replacement);
-      replacement.querySelectorAll('.response,.needs-text,pre').forEach((node,i)=>{node.scrollTop=oldScroll[i]?.[0]||0;node.scrollLeft=oldScroll[i]?.[1]||0;});
-    }
-    const ordered=visibleSessions(), index=ordered.findIndex(s=>responseKey(s)===key);
-    const next=ordered.slice(index+1).map(responseKey).map(k=>sessionsNode.querySelector(`[data-key="${CSS.escape(k)}"]`)).find(Boolean);
-    if (next) sessionsNode.insertBefore(replacement,next); else sessionsNode.append(replacement);
-    sizeSessionCards([replacement]);
+    const oldScroll = old ? [...old.querySelectorAll('.response,.needs-text,pre')].map(node=>[node.scrollTop,node.scrollLeft]) : [];
+    if (old) { replacement.style.setProperty('--session-rows', old.style.getPropertyValue('--session-rows')); old.replaceWith(replacement); }
+    // One pass over the cards finds the next one; a page-wide search per later card made each patch cost O(cards²).
+    const ordered=visibleSessions(), index=ordered.findIndex(s=>responseKey(s)===key), cards=new Map();
+    for (const node of sessionsNode.children) cards.set(node.dataset.key, node);
+    const next=ordered.slice(index+1).map(s=>cards.get(responseKey(s))).find(Boolean) || null;
+    if (replacement.parentNode !== sessionsNode || replacement.nextElementSibling !== next) sessionsNode.insertBefore(replacement,next);
+    // Write only offsets that were scrolled: each write, and a synchronous size read, forced a layout of the whole grid.
+    // The resize observer that renderCard attaches sizes the card before it is painted.
+    replacement.querySelectorAll('.response,.needs-text,pre').forEach((node,i)=>{
+      const [top,left]=oldScroll[i]||[0,0];
+      if (top) node.scrollTop=top;
+      if (left) node.scrollLeft=left;
+    });
     restoreCardFocus(focus, replacement);
     $('#sessions-empty').hidden=sessionsNode.children.length>0;
     $('#sessions-empty-actions').hidden=sessionsNode.children.length>0 || !$('#session-search').value.trim();
