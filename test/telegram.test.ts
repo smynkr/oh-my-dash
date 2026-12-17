@@ -3695,7 +3695,39 @@ describe("Telegram native question answers", () => {
     const card = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt)!;
     tapQuestion(f, "rejected-tap", id, 0, "0", card.messageId);
     await eventually(() => reports.length === 1, "keyboard edit report");
-    expect(reports).toEqual(["telegram question keyboard:TG_HTTP_400"]);
+    expect(reports).toEqual(["telegram question keyboard:TG_HTTP_400_message_not_found"]);
+  });
+  test("names a known Telegram failure with a token of its own and keeps the Bot API text out", async () => {
+    const reports: Array<{ code?: string; message: string }> = [];
+    const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() },
+      reportError: (_area, error) => reports.push({ code: (error as { code?: string }).code, message: error instanceof Error ? error.message : "" }) });
+    const cases: Array<[number, string, string]> = [
+      [400, "Bad Request: message to edit not found", "TG_HTTP_400_message_not_found"],
+      [400, "Bad Request: message can't be edited", "TG_HTTP_400_message_locked"],
+      [400, "Bad Request: MESSAGE_ID_INVALID", "TG_HTTP_400_message_not_found"],
+      [400, "Bad Request: message thread not found", "TG_HTTP_400_thread_not_found"],
+      [400, "Bad Request: chat not found", "TG_HTTP_400_chat_not_found"],
+      [400, "Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 7", "TG_HTTP_400_bad_entities"],
+      [400, "Bad Request: message is too long", "TG_HTTP_400_too_long"],
+      [400, "Bad Request: reply markup is too long", "TG_HTTP_400_bad_keyboard"],
+      [400, "Bad Request: BUTTON_DATA_INVALID", "TG_HTTP_400_bad_keyboard"],
+      [403, "Forbidden: bot was blocked by the user", "TG_HTTP_403_blocked"],
+      [403, "Forbidden: bot was kicked from the supergroup chat", "TG_HTTP_403_removed"],
+      [400, "Bad Request: synthetic failure text", "TG_HTTP_400"],
+    ];
+    f.bot.replyMarkupSequence = cases.map(([status, description]) => ({ status, body: { ok: false, error_code: status, description } }));
+    const { id } = registerClaudeQuestion(f, "reason-keyboard", [
+      { id: "colors", question: "Which colors?", options: [{ label: "Red" }, { label: "Green" }], multi: true },
+    ]);
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(id).some(item => !item.prompt), "question card");
+    const card = f.db.telegramQuestionMessagesForQuestion(id).find(item => !item.prompt)!;
+    for (let tap = 0; tap < cases.length; tap++) {
+      tapQuestion(f, `reason-tap-${tap}`, id, 0, String(tap % 2), card.messageId);
+      await eventually(() => reports.length === tap + 1, `keyboard edit report ${tap}`);
+    }
+    expect(reports.map(report => report.code)).toEqual(cases.map(([, , code]) => code));
+    expect(reports.every(report => report.message === "")).toBe(true);
+    for (const [, description] of cases) expect(JSON.stringify(reports)).not.toContain(description);
   });
 
   test.each([

@@ -322,7 +322,8 @@ export function createDashServer(options: ServerOptions = {}) {
     const count = (errors.get(key)?.count ?? 0) + 1;
     errors.set(key, { count, lastAt: now() });
     // Log the first occurrence and then each doubling: a repeating failure stays visible without flooding the log.
-    if ((count & (count - 1)) === 0) console.error(`dash ${area}: ${code}${count > 1 ? ` (x${count})` : ""}`);
+    // The UTC time leads the line: the log file is the only record of when a failure happened across restarts.
+    if ((count & (count - 1)) === 0) console.error(`${new Date(now()).toISOString()} dash ${area}: ${code}${count > 1 ? ` (x${count})` : ""}`);
   };
   const errorCounts = () => Object.fromEntries([...errors].map(([key, seen]) =>
     [key, { count: seen.count, lastAgoSec: Math.max(0, Math.floor((now() - seen.lastAt) / 1000)) }]));
@@ -1702,16 +1703,27 @@ export function createDashServer(options: ServerOptions = {}) {
     replies?.close(); clearInterval(heartbeat); db.close();
     throw new Error("DASH_BIND must be a loopback address");
   }
+  // A route that throws is counted and answered here. Bun's default answer is a development error page that
+  // carries the error message and source to the client, and nothing reaches /healthz.
+  const serve = (listener: "loopback" | "tailnet") => async (request: Request, listenerServer: Bun.Server<undefined>): Promise<Response> => {
+    try { return await handle(request, listenerServer.port, () => listenerServer.timeout(request, 0), listener); }
+    catch (error) {
+      reportError("request", error);
+      return error instanceof Error && transientStorage(error) ? json({ error: "unavailable" }, 503) : json({ error: "internal error" }, 500);
+    }
+  };
   const server = Bun.serve({
     hostname,
     port: options.port ?? Number(process.env.DASH_PORT ?? 4777),
-    fetch: (request, listenerServer) => handle(request, listenerServer.port, () => listenerServer.timeout(request, 0), "loopback"),
+    development: false,
+    fetch: serve("loopback"),
   });
   let tailnetServer: typeof server | undefined;
   try {
     if (tailnetPort !== undefined) tailnetServer = Bun.serve({
       hostname: "127.0.0.1", port: tailnetPort,
-      fetch: (request, listenerServer) => handle(request, listenerServer.port, () => listenerServer.timeout(request, 0), "tailnet"),
+      development: false,
+      fetch: serve("tailnet"),
     });
   } catch (error) { replies?.close(); clearInterval(heartbeat); server.stop(true); db.close(); throw error; }
   let livenessTimer: ReturnType<typeof setInterval> | undefined;
