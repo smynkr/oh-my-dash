@@ -51,6 +51,21 @@ type TelegramMessage = {
 type TelegramCallback = { id: string; data?: string; from?: { id: number };
   message?: { message_id?: number; chat?: { id: number; type?: string }; message_thread_id?: number } };
 type ApiResponse<T> = { ok: boolean; result?: T; error_code?: number; description?: string; parameters?: { retry_after?: number } };
+// Known Bot API failure descriptions, named by a token of dash's own so /healthz and the log can tell them apart.
+// Only the token is kept: the description itself never reaches a report. Anything else keeps the bare status.
+const FAILURE_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^Bad Request: (?:message to (?:edit|delete) not found|MESSAGE_ID_INVALID)/i, "message_not_found"],
+  [/^Bad Request: message can't be (?:edited|deleted)/i, "message_locked"],
+  [/^Bad Request: message thread not found/i, "thread_not_found"],
+  [/^Bad Request: chat not found/i, "chat_not_found"],
+  [/^Bad Request: can't parse entities/i, "bad_entities"],
+  [/^Bad Request: (?:message|text) is too long/i, "too_long"],
+  [/^Bad Request: (?:reply markup is too long|BUTTON_DATA_INVALID)/i, "bad_keyboard"],
+  [/^Forbidden: bot was blocked by the user/i, "blocked"],
+  [/^Forbidden: bot was kicked/i, "removed"],
+];
+const failureReason = (description: unknown) =>
+  typeof description === "string" ? FAILURE_REASONS.find(([pattern]) => pattern.test(description))?.[1] : undefined;
 
 export interface TelegramOptions {
   db: DashDB;
@@ -392,8 +407,8 @@ export function createTelegram(opts: TelegramOptions) {
 
   class ApiError extends Error {
     readonly code: string;
-    constructor(readonly status: number, readonly retryAfter = 0, readonly unchanged = false, readonly ambiguous = false) {
-      super(); this.name = "TelegramApiError"; this.code = ambiguous ? "TG_BODY_UNREADABLE" : `TG_HTTP_${status}`;
+    constructor(readonly status: number, readonly retryAfter = 0, readonly unchanged = false, readonly ambiguous = false, reason?: string) {
+      super(); this.name = "TelegramApiError"; this.code = ambiguous ? "TG_BODY_UNREADABLE" : `TG_HTTP_${status}${reason ? `_${reason}` : ""}`;
     }
   }
   const call = async <T>(method: string, body: Record<string, unknown>): Promise<T> => {
@@ -410,7 +425,8 @@ export function createTelegram(opts: TelegramOptions) {
     // A 200 whose body is unreadable may already have been applied by Telegram, so a send must not retry it.
     if (response.ok && !readable) throw new ApiError(response.status, 0, false, true);
     if (!response.ok || !payload?.ok) throw new ApiError(payload?.error_code ?? response.status ?? 500,
-      Number(payload?.parameters?.retry_after ?? 0), payload?.description?.startsWith("Bad Request: message is not modified") === true);
+      Number(payload?.parameters?.retry_after ?? 0), payload?.description?.startsWith("Bad Request: message is not modified") === true,
+      false, failureReason(payload?.description));
     return payload.result as T;
   };
   const sendText = (destination: Destination, text: string, keyboard?: Record<string, unknown>, replyTo?: number, disableNotification = false) =>

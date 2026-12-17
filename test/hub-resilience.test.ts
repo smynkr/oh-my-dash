@@ -147,14 +147,16 @@ test("a repeated failure is counted, with a log line on its first occurrence and
   const lines: string[] = [];
   const oldError = console.error;
   console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  clock = Date.UTC(2026, 0, 1, 3);
   try {
-    for (let pass = 0; pass < 5; pass++) await app.runLiveness();
+    for (let pass = 0; pass < 5; pass++) { if (pass) clock += 15_000; await app.runLiveness(); }
   } finally { console.error = oldError; }
 
+  // Each line carries the collector's UTC time, so the log alone says when a failure happened.
   expect(lines).toEqual([
-    "dash claude liveness: Error:timeout",
-    "dash claude liveness: Error:timeout (x2)",
-    "dash claude liveness: Error:timeout (x4)",
+    "2026-01-01T03:00:00.000Z dash claude liveness: Error:timeout",
+    "2026-01-01T03:00:15.000Z dash claude liveness: Error:timeout (x2)",
+    "2026-01-01T03:00:45.000Z dash claude liveness: Error:timeout (x4)",
   ]);
   clock += 7_000;
   expect((await health()).errors).toEqual({ "claude liveness:Error:timeout": { count: 5, lastAgoSec: 7 } });
@@ -233,6 +235,30 @@ test("a repeated identical report of an ended session is not broadcast again", a
     expect(second).toBe("quiet");
     expect(app.db.getSession(key)).toMatchObject({ status: "ended" });
   } finally { await stream.close(); }
+});
+
+test("a route that throws answers with a plain status, counts the failure and sends no error detail", async () => {
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    app.db.listSessions = () => { throw new Error("synthetic route failure /synthetic/source/path"); };
+    const failed = await fetch(`${base}/api/sessions`);
+    expect(failed.status).toBe(500);
+    expect(failed.headers.get("content-type")).toContain("application/json");
+    const failedBody = await failed.text();
+    expect(JSON.parse(failedBody)).toEqual({ error: "internal error" });
+    expect(failedBody).not.toContain("synthetic");
+
+    app.db.listSessions = () => { throw Object.assign(new Error("synthetic disk full"), { name: "SQLiteError", code: "SQLITE_FULL" }); };
+    const full = await fetch(`${base}/api/sessions`);
+    expect(full.status).toBe(503);
+    expect(await full.json()).toEqual({ error: "unavailable" });
+
+    expect((await health()).errors).toEqual({
+      "request:Error:unknown": { count: 1, lastAgoSec: 0 },
+      "request:SQLiteError:SQLITE_FULL": { count: 1, lastAgoSec: 0 },
+    });
+  } finally { console.error = quiet; }
 });
 
 test("health answers with its counters when the database cannot be read", async () => {
