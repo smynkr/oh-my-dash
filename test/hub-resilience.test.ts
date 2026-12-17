@@ -152,12 +152,35 @@ test("a repeated failure is counted, with a log line on its first occurrence and
   } finally { console.error = oldError; }
 
   expect(lines).toEqual([
-    "dash claude liveness: Error:SIGTERM",
-    "dash claude liveness: Error:SIGTERM (x2)",
-    "dash claude liveness: Error:SIGTERM (x4)",
+    "dash claude liveness: Error:timeout",
+    "dash claude liveness: Error:timeout (x2)",
+    "dash claude liveness: Error:timeout (x4)",
   ]);
   clock += 7_000;
-  expect((await health()).errors).toEqual({ "claude liveness:Error:SIGTERM": { count: 5, lastAgoSec: 7 } });
+  expect((await health()).errors).toEqual({ "claude liveness:Error:timeout": { count: 5, lastAgoSec: 7 } });
+});
+
+// Shapes measured from Bun's execFile: the Claude CLI traps SIGTERM and exits 143, an output overflow is a
+// RangeError with its own code, and a probe that fails on its own reports its exit code.
+test("a probe killed on timeout is labelled timeout whatever it exits with; other failures keep their code", async () => {
+  const failures = [
+    Object.assign(new Error("Command failed"), { code: 143, signal: null, killed: true }),
+    Object.assign(new RangeError("stdout maxBuffer length exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }),
+    Object.assign(new Error("Command failed"), { code: 3, signal: null, killed: false }),
+  ];
+  app.close();
+  start({ pollClaude: async () => { throw failures.shift(); } });
+  const oldError = console.error;
+  console.error = () => {};
+  try {
+    for (let pass = 0; pass < 3; pass++) await app.runLiveness();
+  } finally { console.error = oldError; }
+
+  expect((await health()).errors).toEqual({
+    "claude liveness:Error:timeout": { count: 1, lastAgoSec: 0 },
+    "claude liveness:RangeError:ERR_CHILD_PROCESS_STDIO_MAXBUFFER": { count: 1, lastAgoSec: 0 },
+    "claude liveness:Error:3": { count: 1, lastAgoSec: 0 },
+  });
 });
 
 test("an event is still broadcast when recording its source report fails", async () => {

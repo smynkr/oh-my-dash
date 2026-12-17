@@ -312,10 +312,11 @@ export function createDashServer(options: ServerOptions = {}) {
   const errors = new Map<string, { count: number; lastAt: number }>();
   const errorToken = (value: unknown) => String(value).replace(/[^\w.-]/g, "_").slice(0, 48);
   const reportError = (area: string, error: unknown) => {
-    const failure = error as { code?: unknown; signal?: unknown } | null;
-    // A command killed on timeout has no exit code, only the signal that ended it.
-    const code = error instanceof Error
-      ? `${errorToken(error.name)}:${errorToken(failure?.code ?? failure?.signal ?? "unknown")}` : typeof error;
+    const failure = error as { code?: unknown; signal?: unknown; killed?: unknown } | null;
+    // execFile marks a command it killed on timeout. Its exit code or signal is not the cause: a child that traps
+    // SIGTERM (the Claude CLI exits 143) would otherwise look like a failure of its own.
+    const cause = failure?.killed === true && typeof failure.code !== "string" ? "timeout" : failure?.code ?? failure?.signal ?? "unknown";
+    const code = error instanceof Error ? `${errorToken(error.name)}:${errorToken(cause)}` : typeof error;
     const named = `${area}:${code}`;
     const key = errors.has(named) || errors.size < 100 ? named : "other";
     const count = (errors.get(key)?.count ?? 0) + 1;
