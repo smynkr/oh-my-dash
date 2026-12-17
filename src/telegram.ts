@@ -375,9 +375,12 @@ export function createTelegram(opts: TelegramOptions) {
   const unpair = () => {
     for (const key of ["telegram.chat_id", "telegram.user_id", "telegram.username", "telegram.topics"]) db.deleteSetting(key);
     db.deleteSettingsPrefix("telegram.mode.");
-    pairEpoch++;
     for (const card of [...questionCards.values()]) invalidateQuestionCard(card);
+    // The epoch moves after these clears, so their failures carry the old pairing and are not retried into a later one.
     for (const message of db.telegramQuestionMessages()) clearTelegramQuestionMessage(message);
+    for (const { message } of [...questionCleanupRetries.values()]) clearTelegramQuestionMessage(message);
+    pairEpoch++;
+    questionCleanupRetries.clear();
     questionCards.clear(); retryQuestionCards.clear(); questionParts.clear(); questionRetries.clear(); ambiguousQuestions.clear();
     chatId = userId = undefined; queue.length = 0; muted.clear(); ids.clear(); statusMaps.clear();
     alertMessages.clear(); db.clearAlertUpdates(); db.expireLiveCards();
@@ -1076,20 +1079,52 @@ export function createTelegram(opts: TelegramOptions) {
     }
     return dto.harness === "omp";
   };
+  // A cleanup Telegram does not confirm for a transient reason is kept here, and the 60 s sweep tries again. Its row is
+  // not put back, so taps, prompt replies and card rebuilds treat the message as gone, and a restart cannot bring the
+  // keyboard back as live; a restart does drop the retry.
+  const questionCleanupRetries = new Map<string, { message: TelegramQuestionMessage; attempts: number; queued: boolean }>();
+  const QUESTION_CLEANUP_ATTEMPTS = 10;
   const clearTelegramQuestionMessage = (message: TelegramQuestionMessage) => {
+    const key = `${message.chatId}:${message.messageId}`, epoch = pairEpoch;
+    // One try at a time per message: while a retry waits behind other sends, a later sweep leaves it alone.
+    const retry = questionCleanupRetries.get(key);
+    if (retry?.queued) return;
+    if (retry) retry.queued = true;
     db.deleteTelegramQuestionMessage(message.chatId, message.messageId);
     const next = sendChain.then(async () => {
-      if (!token || !base) return;
-      const delay = Math.max(0, 1000 - (now() - lastSendAt));
-      if (delay) await wait(delay);
-      if (!token || !base) return;
-      lastSendAt = now();
-      await call(message.prompt ? "deleteMessage" : "editMessageReplyMarkup", message.prompt
-        ? { chat_id: message.chatId, message_id: message.messageId }
-        : { chat_id: message.chatId, message_id: message.messageId, reply_markup: { inline_keyboard: [] } });
+      try {
+        if (!token || !base) return;
+        const delay = Math.max(0, 1000 - (now() - lastSendAt));
+        if (delay) await wait(delay);
+        if (!token || !base) return;
+        lastSendAt = now();
+        await call(message.prompt ? "deleteMessage" : "editMessageReplyMarkup", message.prompt
+          ? { chat_id: message.chatId, message_id: message.messageId }
+          : { chat_id: message.chatId, message_id: message.messageId, reply_markup: { inline_keyboard: [] } });
+        questionCleanupRetries.delete(key);
+      } catch (error) {
+        // 400 and 403 mean the message is gone or cannot change, so a retry cannot help and there is nothing to report.
+        const transient = !(error instanceof ApiError && (error.unchanged || error.status === 400 || error.status === 403));
+        const attempts = (questionCleanupRetries.get(key)?.attempts ?? 0) + 1;
+        // Only the same pairing retries: an unpaired chat's cleanup must never run on into a later pairing.
+        if (transient && attempts < QUESTION_CLEANUP_ATTEMPTS && epoch === pairEpoch) {
+          questionCleanupRetries.set(key, { message, attempts, queued: false });
+          return;
+        }
+        questionCleanupRetries.delete(key);
+        if (transient) report("telegram question cleanup", error);
+      } finally {
+        const pending = questionCleanupRetries.get(key);
+        if (pending) pending.queued = false;
+      }
     });
     sendChain = next.catch(error => report("telegram question cleanup", error));
     void next.catch(() => {});
+  };
+  // Runs from the 60 s sweep. Each pending cleanup that is not already waiting to be sent is sent again.
+  const retryQuestionCleanups = () => {
+    if (!token) return;
+    for (const { message } of [...questionCleanupRetries.values()]) clearTelegramQuestionMessage(message);
   };
   const invalidateQuestionCard = (card: QuestionCard) => {
     card.active = false;
@@ -2190,7 +2225,7 @@ export function createTelegram(opts: TelegramOptions) {
       running = true;
       if (topicsEnabled) seedUrgentEpisodes();
       failStrandedCards();
-      stopAlertTimer = setTimer(() => { sweepUrgentEpisodes(); sweepAlertUpdates(); failStrandedCards(); sweepDrafts(); retryQuestionCardSends(); }, 60_000);
+      stopAlertTimer = setTimer(() => { sweepUrgentEpisodes(); sweepAlertUpdates(); failStrandedCards(); sweepDrafts(); retryQuestionCardSends(); retryQuestionCleanups(); }, 60_000);
       void run();
     },
     close() { running = false; stopAlertTimer(); stopAlertTimer = () => {}; abort.abort(); queue.length = 0; token = undefined; suggestionEditPrompts.clear(); },

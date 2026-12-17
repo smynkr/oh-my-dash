@@ -3467,6 +3467,126 @@ describe("Telegram native question answers", () => {
     expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(1);
   });
 
+  // A question's saved keyboard, with the 60 s sweep captured so a test can run one tick by hand.
+  const keyboardFixture = async (sessionId: string) => {
+    let sweep!: () => void;
+    const reports: string[] = [];
+    const f = await pairedFixture({ repliesEnabled: true, observeReplies: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; },
+      reportError: area => reports.push(area) });
+    const question = registerClaudeQuestion(f, sessionId, [
+      { id: "route", question: "Which route?", options: [{ label: "Local" }, { label: "Remote" }] },
+    ]);
+    await apiSettled(() => f.db.telegramQuestionMessagesForQuestion(question.id).length === 1, "question keyboard saved");
+    return { f, ...question, reports, tick: () => sweep() };
+  };
+  const badGateway = { status: 502, body: { ok: false, error_code: 502, description: "Bad Gateway" } };
+  const cleanupCalls = (f: Awaited<ReturnType<typeof pairedFixture>>) => f.bot.count("editMessageReplyMarkup");
+
+  // The retry lives only in memory: the row is gone at once, so a restart cannot bring the keyboard back as live.
+  test("a question cleanup Telegram does not confirm drops its row at once and the 60 s sweep sends it again", async () => {
+    const { f, id, key, toolUseId, reports, tick } = await keyboardFixture("cleanup-retry");
+    f.bot.replyMarkupSequence = [badGateway];
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    await apiSettled(() => cleanupCalls(f) === 1, "failed keyboard cleanup");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    expect(reports).toEqual([]);
+
+    tick();
+    await apiSettled(() => cleanupCalls(f) === 2, "retried keyboard cleanup");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    expect(f.bot.calls.filter(call => call.method === "editMessageReplyMarkup").map(call => call.body.reply_markup))
+      .toEqual([{ inline_keyboard: [] }, { inline_keyboard: [] }]);
+    expect(reports).toEqual([]);
+  });
+
+  test("sweeps that run while a cleanup retry is still waiting to be sent do not queue it twice", async () => {
+    const { f, id, key, toolUseId, reports, tick } = await keyboardFixture("cleanup-single-flight");
+    f.bot.replyMarkupSequence = [badGateway];
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    await apiSettled(() => cleanupCalls(f) === 1, "failed keyboard cleanup");
+
+    tick(); tick();
+    await apiSettled(() => cleanupCalls(f) >= 2, "one retry sent");
+    await Bun.sleep(1200);
+    expect(cleanupCalls(f)).toBe(2);
+    tick();
+    await Bun.sleep(50);
+    expect(cleanupCalls(f)).toBe(2);
+    expect(reports).toEqual([]);
+  });
+
+  test("a question cleanup is tried at most ten times, then dropped and reported once", async () => {
+    const { f, id, key, toolUseId, reports, tick } = await keyboardFixture("cleanup-bounded");
+    f.bot.replyMarkupSequence = Array.from({ length: 10 }, () => badGateway);
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    for (let attempt = 1; attempt < 10; attempt++) {
+      await apiSettled(() => cleanupCalls(f) === attempt, `cleanup attempt ${attempt}`);
+      tick();
+    }
+    await apiSettled(() => cleanupCalls(f) === 10 && reports.length === 1, "dropped cleanup");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    expect(reports).toEqual(["telegram question cleanup"]);
+
+    tick();
+    await Bun.sleep(50);
+    expect(cleanupCalls(f)).toBe(10);
+    expect(reports).toEqual(["telegram question cleanup"]);
+  });
+
+  test("a question cleanup answered 400 clears its row at once and is not retried", async () => {
+    const { f, id, key, toolUseId, reports, tick } = await keyboardFixture("cleanup-gone");
+    f.bot.replyMarkupSequence = [{ status: 400, body: { ok: false, error_code: 400, description: "Bad Request: message to edit not found" } }];
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    await apiSettled(() => cleanupCalls(f) === 1 && f.db.telegramQuestionMessagesForQuestion(id).length === 0, "message-gone cleanup");
+    tick();
+    await Bun.sleep(50);
+    expect(cleanupCalls(f)).toBe(1);
+    expect(reports).toEqual([]);
+  });
+
+  test("a tap on a keyboard whose cleanup is still pending answers expired and submits nothing", async () => {
+    const { f, id, key, toolUseId } = await keyboardFixture("cleanup-stale-tap");
+    const card = f.db.telegramQuestionMessagesForQuestion(id)[0]!;
+    const pending = f.replies!.waitQuestion(key, id, toolUseId, 30_000);
+    f.bot.replyMarkupSequence = [badGateway];
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    expect(await pending).toEqual({ status: 409 });
+    await apiSettled(() => cleanupCalls(f) === 1, "cleanup still pending");
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+
+    const sent = f.bot.count("sendMessage");
+    tapQuestion(f, "stale-tap", id, 0, "0", card.messageId);
+    await eventually(() => f.bot.count("answerCallbackQuery") === 1, "stale tap answered");
+    expect(f.bot.calls.find(call => call.method === "answerCallbackQuery")!.body.text).toBe("Expired");
+    expect(f.bot.count("sendMessage")).toBe(sent);
+    expect(f.db.getQuestionInvocation(id, key)?.state).toBe("cancelled");
+  });
+
+  test("unpairing deletes question rows at once, so a cleanup that fails is never retried into the next pairing", async () => {
+    const { f, id, reports, tick } = await keyboardFixture("cleanup-unpair");
+    f.bot.replyMarkupSequence = [badGateway];
+    f.telegram.unpair();
+    expect(f.db.telegramQuestionMessagesForQuestion(id)).toHaveLength(0);
+    await apiSettled(() => cleanupCalls(f) === 1, "unpair keyboard cleanup");
+    tick();
+    await Bun.sleep(50);
+    expect(cleanupCalls(f)).toBe(1);
+    expect(reports).toEqual(["telegram question cleanup"]);
+  });
+
+  test("unpairing gives a pending cleanup retry one last try and never retries it into the next pairing", async () => {
+    const { f, id, key, toolUseId, reports, tick } = await keyboardFixture("cleanup-unpair-pending");
+    f.bot.replyMarkupSequence = [badGateway, badGateway];
+    expect(f.replies!.cancelQuestion(id, key, toolUseId)).toBe(true);
+    await apiSettled(() => cleanupCalls(f) === 1, "failed keyboard cleanup");
+    f.telegram.unpair();
+    await apiSettled(() => cleanupCalls(f) === 2 && reports.length === 1, "last cleanup try at unpair");
+    expect(reports).toEqual(["telegram question cleanup"]);
+    tick();
+    await Bun.sleep(50);
+    expect(cleanupCalls(f)).toBe(2);
+  });
+
   test("a parked question card keeps the picks already made when its retry succeeds", async () => {
     let sweep!: () => void;
     const f = await pairedFixture({ repliesEnabled: true, clock: { now: Date.now() }, setTimer: fn => { sweep = fn; return () => {}; } });

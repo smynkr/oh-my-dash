@@ -458,7 +458,7 @@ test("a question answer or approval decision that times out says the outcome is 
   expect(state.replyPending.has(key)).toBe(false);
 });
 
-test("a resync after a reconnect shows Live only once the session list loads, and retries a failed one with a capped backoff", async () => {
+test("a resync after a reconnect shows Live and reloads the unread position only once the session list loads, and retries a failed one with a capped backoff", async () => {
   const source = slice("  let streamEpoch = 0;", "  function connect() {");
   const states: Array<[string, boolean]> = [];
   const timers: Array<{ run: () => void; delay: number }> = [];
@@ -479,12 +479,14 @@ test("a resync after a reconnect shows Live only once the session list loads, an
   await settle();
   expect(states).toEqual([["Resyncing", false], ["Data may be stale · retrying", false]]);
   expect(timers.map(timer => timer.delay)).toEqual([1_000]);
-  expect(reads).toEqual(["host|claude|s1"]);
+  // A failed attempt leaves the unread position to the retry.
+  expect(reads).toEqual([]);
 
   // Each further failure doubles the wait, up to 30 s.
   for (let attempt = 0; attempt < 6; attempt++) { timers.at(-1)?.run(); await settle(); }
   expect(timers.map(timer => timer.delay)).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
   expect(states.every(([text, ok]) => ok === false)).toBe(true);
+  expect(reads).toEqual([]);
 
   // The next attempt succeeds: Live is shown only now.
   listOk = true;
@@ -492,6 +494,8 @@ test("a resync after a reconnect shows Live only once the session list loads, an
   expect(states.at(-1)).toEqual(["Live", true]);
   expect(states.filter(([text]) => text === "Live")).toHaveLength(1);
   expect(loads).toBe(8);
+  // The unread position is reloaded once, after the list loads.
+  expect(reads).toEqual(["host|claude|s1"]);
 
   // A stream that has moved on (an error or a newer open) ends the old resync: its retry does nothing.
   listOk = false;
@@ -503,6 +507,15 @@ test("a resync after a reconnect shows Live only once the session list loads, an
   timers.at(-1)?.run(); await settle();
   expect(states.length).toBe(before);
   expect(timers.length).toBe(timersBefore);
+  // A resync whose list loads after its stream has moved on neither shows Live nor reloads the unread position.
+  listOk = true;
+  const superseded = app.bumpEpoch();
+  app.resyncSessions(superseded);
+  app.bumpEpoch();
+  const statesBefore = states.length;
+  await settle();
+  expect(states.slice(statesBefore)).toEqual([]);
+  expect(reads).toEqual(["host|claude|s1"]);
   // The stream's open and error handlers drive this: an open starts a resync, an error moves the epoch on.
   expect(script).toContain("source.onopen=()=>{ resyncSessions(++streamEpoch);");
   expect(script).toContain("source.onerror=()=>{ streamEpoch++;");

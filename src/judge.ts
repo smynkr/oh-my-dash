@@ -4,9 +4,12 @@ import { join, resolve } from "node:path";
 
 export type JudgeErrorKind = "spawn" | "timeout" | "usage_limit" | "exit" | "invalid_json" | "schema" | "closed" | "skipped";
 export class JudgeError extends Error {
+  // The kind, plus the exit code when there is one (for example exit_3): a token the hub's error log keeps.
+  readonly code: string;
   constructor(readonly kind: JudgeErrorKind, readonly exitCode?: number) {
     super(exitCode === undefined ? `judge ${kind}` : `judge ${kind} (exit ${exitCode})`);
     this.name = "JudgeError";
+    this.code = exitCode === undefined ? kind : `${kind}_${exitCode}`;
   }
 }
 export type JudgeModel = "gpt-6-luna" | "gpt-reserve";
@@ -16,6 +19,8 @@ export type Judge = { judge<T>(prompt: string, schema: object, options?: JudgeOp
 
 const STDERR_CAP = 64 * 1024;
 const KILL_GRACE_MS = 2000;
+// After a usage-limit line the child gets this long to exit on its own, so a run that still exits 0 keeps its output.
+const USAGE_EXIT_GRACE_MS = 2000;
 const STDERR_DRAIN_MS = 1000;
 // Source evidence, codex-cli 0.160.1 (openai/codex tag rust-v0.160.1 = d27764b8): exec's human output prints
 // `"ERROR:".style(red).style(bold)` + " " + TurnError.message (exec/src/event_processor_with_human_output.rs:254,330),
@@ -134,7 +139,8 @@ export function createJudge(options: { bin?: string; dataDir?: string; maxConcur
     const dir = await mkdtemp(join(root, "j-"));
     let proc: Bun.Subprocess<"pipe", "ignore", "pipe"> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false, cancelled = false, usageLimit = false;
+    let timedOut = false, cancelled = false, usageLimit = false, usageStopped = false;
+    let usageStop: ReturnType<typeof setTimeout> | undefined;
     // codex runs in its own process group, so a timeout or close() also stops the commands it started.
     const killGroup = (signal: NodeJS.Signals) => {
       if (!proc) return;
@@ -154,26 +160,35 @@ export function createJudge(options: { bin?: string; dataDir?: string; maxConcur
         proc = Bun.spawn([...judgeArgv(bin, model, dir)], { cwd: dir, stdin: "pipe", stdout: "ignore", stderr: "pipe", detached: true });
       } catch { throw new JudgeError("spawn"); }
       running.add(cancel);
-      const child = proc, stderr = watchStderr(child.stderr as ReadableStream<Uint8Array>, () => { usageLimit = true; });
+      const child = proc, stderr = watchStderr(child.stderr as ReadableStream<Uint8Array>, () => {
+        // A child that lingers past the usage line is stopped after a grace period, so it is not read as a timeout.
+        if (usageLimit) return;
+        usageLimit = true;
+        usageStop = setTimeout(() => { usageStopped = true; stop(); }, USAGE_EXIT_GRACE_MS);
+      });
       timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
       // Never await stdin on its own: a child that stops reading must still hit the timeout path.
       (async () => { child.stdin.write(prompt); await child.stdin.end(); })().catch(() => { /* an early exit is classified below */ });
       const code = await child.exited;
+      // The child has exited: neither stop can fire during the stderr drain and recast a finished run.
+      clearTimeout(timer); clearTimeout(usageStop);
       // An orphaned grandchild can hold stderr open past the child's exit; stop reading after a short drain.
       if (await Promise.race([stderr.done.then(() => true), Bun.sleep(STDERR_DRAIN_MS).then(() => false)]) === false) stderr.cancel();
       if (cancelled) throw new JudgeError("closed");
+      // A run stopped after its usage line is a usage limit whatever it exits with, so the reserve model still runs.
+      if (usageLimit && (timedOut || usageStopped || code !== 0)) throw new JudgeError("usage_limit", code);
       if (timedOut) throw new JudgeError("timeout");
-      if (code !== 0) throw usageLimit ? new JudgeError("usage_limit", code) : new JudgeError("exit", code);
+      if (code !== 0) throw new JudgeError("exit", code);
       let parsed: unknown;
       try { parsed = JSON.parse(await readFile(join(dir, "last-message.json"), "utf8")); } catch { throw new JudgeError("invalid_json"); }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new JudgeError("invalid_json");
       if (!matchesSchema(schema, parsed)) throw new JudgeError("schema");
       return parsed;
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer); clearTimeout(usageStop);
       if (proc && proc.exitCode === null && proc.signalCode === null) { killGroup("SIGKILL"); await proc.exited; }
       // Leftover group members (shell commands codex started) never outlive the run; the leader is already reaped.
-      if (proc && (timedOut || cancelled)) killGroup("SIGKILL");
+      if (proc && (timedOut || cancelled || usageStopped)) killGroup("SIGKILL");
       clearTimeout(killTimer);
       running.delete(cancel);
       await rm(dir, { recursive: true, force: true }).catch(() => {});

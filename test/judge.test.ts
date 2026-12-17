@@ -32,6 +32,9 @@ case "$mode" in
   usage-once) if [ "$model" = gpt-6-luna ]; then printf '${USAGE_LINE}\\n' >&2; exit 1; fi; printf '{"choice":"B"}' > "$out" ;;
   ratelimit) printf 'ERROR: 429 Too Many Requests: rate limit reached\\nYou’ve hit your usage limit\\n' >&2; exit 1 ;;
   usage-ok) printf '${USAGE_LINE}\\n' >&2; printf '{"choice":"B"}' > "$out" ;;
+  usage-linger) printf '${USAGE_LINE}\\n' >&2; exec sleep 30 ;;
+  usage-drain) if [ "$model" = gpt-6-luna ]; then sleep 4 & printf '${USAGE_LINE}\\n' >&2; sleep 1.5; printf '{"choice":"B"}' > "$out"; exit 0; fi; printf '{"choice":"R"}' > "$out" ;;
+  usage-term0) if [ "$model" = gpt-6-luna ]; then (trap '' TERM; exec sleep 31) & echo $! > "$F/gc"; printf '${USAGE_LINE}\\n' >&2; trap 'exit 0' TERM; sleep 30 & wait; exit 0; fi; printf '{"choice":"B"}' > "$out" ;;
   exit) printf 'stderr secret tokenaaaa:bbbb\\n' >&2; exit 3 ;;
   sleep) exec sleep 30 ;;
   grandchild) (trap '' TERM; exec sleep 31) & echo $! > "$F/gc"; exec sleep 30 ;;
@@ -129,6 +132,35 @@ describe("judge runner", () => {
     expect(await make().judge<{ choice: string }>("p", SCHEMA)).toEqual({ choice: "B" });
     expect(calls()).toHaveLength(1);
   });
+
+  // The child exits 0 1.5 s after its usage line while a leftover command holds stderr, so the 2 s usage grace would
+  // fire during the 1 s stderr drain if it were still armed.
+  test("a child that exits 0 inside the usage grace keeps its result even when the grace ends during the stderr drain", async () => {
+    mode("usage-drain");
+    expect(await make().judge<{ choice: string }>("p", SCHEMA, { timeoutMs: 15_000 })).toEqual({ choice: "B" });
+    expect(calls().map(c => c.model)).toEqual(["gpt-6-luna"]);
+    expect(judgeDirs()).toEqual([]);
+  }, 20_000);
+
+  test("a usage-limit line from a child that then hangs is stopped and classified usage_limit, not timeout, and falls back to gpt-reserve", async () => {
+    mode("usage-linger");
+    const started = Date.now();
+    const e = await failure(make().judge("p", SCHEMA, { timeoutMs: 15_000 }));
+    expect(e.kind).toBe("usage_limit");
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(calls().map(c => c.model).sort()).toEqual(["gpt-6-luna", "gpt-reserve"]);
+    expect(judgeDirs()).toEqual([]);
+  }, 40_000);
+
+  test("a child stopped after its usage line counts as usage_limit even when it exits 0, and its leftover commands are killed", async () => {
+    mode("usage-term0");
+    expect(await make().judge<{ choice: string }>("p", SCHEMA, { timeoutMs: 15_000 })).toEqual({ choice: "B" });
+    expect(calls().map(c => c.model).sort()).toEqual(["gpt-6-luna", "gpt-reserve"]);
+    const leftover = Number(readFileSync(join(dir, "gc"), "utf8"));
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    for (let i = 0; i < 250 && alive(leftover); i++) await Bun.sleep(20);
+    expect(alive(leftover)).toBe(false);
+  }, 40_000);
 
   test("nonzero exit, malformed output and schema mismatch each yield their kind with no retry and no leaked text", async () => {
     const j = make();
@@ -250,6 +282,15 @@ describe("judge runner", () => {
     mkdirSync(join(dataDir, "judge", "keep"), { recursive: true });
     make();
     expect(judgeDirs()).toEqual(["keep"]);
+  });
+});
+
+describe("JudgeError code", () => {
+  test("is the kind, with the exit code when there is one, in the token form the hub's error log keeps", () => {
+    expect(new JudgeError("exit", 3).code).toBe("exit_3");
+    expect(new JudgeError("usage_limit", 1).code).toBe("usage_limit_1");
+    expect(new JudgeError("timeout").code).toBe("timeout");
+    for (const e of [new JudgeError("exit", 3), new JudgeError("usage_limit", 1), new JudgeError("timeout")]) expect(e.code).toMatch(/^[\w.-]+$/);
   });
 });
 
