@@ -229,7 +229,7 @@ describe("deploy-remote.sh", () => {
 
   test("passes Claude hook options to both installer runs on the remote machine", async () => {
     const options = ["--remote-approvals", "--approval-timeout-ms", "600000", "--remote-questions",
-      "--question-timeout-ms", "90000", "--no-reply", "--autopilot"];
+      "--question-timeout-ms", "90000", "--no-reply", "--autopilot", "--usage"];
     const { runs, stderr } = await installerRuns(options);
     expect(runs).toHaveLength(2);
     expect(runs[0]).toEqual([...base, ...connection, ...options]);
@@ -247,6 +247,7 @@ describe("deploy-remote.sh", () => {
     expect(runs[1]!.slice(4)).toEqual(connection);
     expect(stderr).toContain("no Claude hook options given");
     expect(stderr).toContain("workstation's Claude hooks are reinstalled without remote questions, remote approvals or autopilot");
+    expect(stderr).toContain("and without usage telemetry");
   });
 
   test("refuses options it does not forward before contacting the remote machine", async () => {
@@ -264,6 +265,7 @@ describe("deploy-remote.sh", () => {
       [["--question-timeout-ms", "1;id"], "--question-timeout-ms needs a whole number of milliseconds"],
       [["--autopilot-dialogs", "--remote-questions", "--apply"], "--autopilot-dialogs cannot be combined with --remote-questions"],
       [["--uninstall", "--remote-approvals", "--apply"], "Claude hook options do not apply to --uninstall"],
+      [["--uninstall", "--usage", "--apply"], "Claude hook options do not apply to --uninstall"],
     ];
     for (const [args, message] of cases) {
       const proc = Bun.spawn(["/bin/bash", join(process.cwd(), "scripts/deploy-remote.sh"), "user@192.0.2.10", "workstation", ...args], {

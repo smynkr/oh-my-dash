@@ -8,6 +8,7 @@ import { clip, describePrompt, sessionKey, normalizeQuestions } from "./normaliz
 import { reduceLiveness, reduceOmpActivity, reduceState, type SessionState, type Status } from "./state.ts";
 import type { BackfillSession } from "./backfill.ts";
 import type { LivenessRecord } from "./liveness.ts";
+import type { UsageRecord } from "./usage.ts";
 import { resolveProject, ruleErrors, SEED_PROJECT_RULES, type ProjectRule } from "./projects.ts";
 import type { PreparedAuditContext, ReplyAuditDTO, ReplyAuditInsert } from "./audit.ts";
 import { extractDecisions, extractRecommendation, looksDecisionLike, validateDecisionSet, type DecisionSet } from "./decisions.ts";
@@ -37,6 +38,23 @@ export interface SessionDTO {
   lastActivity: number; unreadCount: number; lastResponses: ResponseDTO[]; sessionKind?: string; turnSeq: number;
   accountAlias?: string; reportedAccountAlias?: string; accountAliasOverride?: string; displayNameOverride?: string;
   codexControl?: CodexControlInfo;
+  /** Claude Code's reported usage (docs/spec/design-usage-cost.md 4.6); absent when the hub holds none. */
+  usage?: SessionUsage;
+}
+export interface UsageTotals {
+  requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; costMicros: number;
+}
+export interface SessionUsage extends UsageTotals { lastAt: number; models: (UsageTotals & { model: string })[] }
+function sessionUsage(rows: Row[]): SessionUsage | undefined {
+  if (!rows.length) return undefined;
+  const models = rows.map(row => ({ model: String(row.model), requests: n(row.requests), inputTokens: n(row.input_tokens),
+    outputTokens: n(row.output_tokens), cacheReadTokens: n(row.cache_read_tokens), cacheCreationTokens: n(row.cache_creation_tokens),
+    costMicros: n(row.cost_micros) }))
+    .sort((a, b) => b.costMicros - a.costMicros || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+  const total = (field: keyof UsageTotals) => models.reduce((sum, model) => sum + model[field], 0);
+  return { requests: total("requests"), inputTokens: total("inputTokens"), outputTokens: total("outputTokens"),
+    cacheReadTokens: total("cacheReadTokens"), cacheCreationTokens: total("cacheCreationTokens"), costMicros: total("costMicros"),
+    lastAt: Math.max(...rows.map(row => n(row.last_at))), models };
 }
 export interface ResponseDTO {
   id: number; sessionKey: string; ts: number; text: string; prompt?: string; seen: boolean; source: "hook" | "backfill";
@@ -178,6 +196,16 @@ function validPicks(raw: unknown, set: DecisionSet): Record<string, number> | nu
   }
   return picks;
 }
+
+/** Usage bounds (docs/spec/design-usage-cost.md 4.5). */
+export const USAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const USAGE_MAX_KEYS = 200_000;
+export const USAGE_KEY_MIN_AGE_MS = 60_000;
+export const USAGE_MAX_UNKNOWN_SESSIONS = 5_000;
+export const USAGE_MAX_MODELS = 16;
+/** Totals saturate here, the largest value one record may carry (src/usage.ts): the sum of two never leaves SQLite's
+ *  64-bit integer range, so a total is never promoted to REAL, and it stays an exact JavaScript number. */
+export const USAGE_TOTAL_MAX = 2 ** 53;
 
 export class DashDB {
   readonly sqlite: Database;
@@ -362,6 +390,19 @@ export class DashDB {
       CREATE UNIQUE INDEX IF NOT EXISTS tg_cards_session_turn ON tg_cards(session_key,turn_seq);
       CREATE INDEX IF NOT EXISTS tg_cards_expiry ON tg_cards(expires_at,state);
       CREATE INDEX IF NOT EXISTS tg_cards_reply ON tg_cards(reply_id);
+      CREATE TABLE IF NOT EXISTS usage_seen (
+        session_key TEXT NOT NULL, dedupe_key TEXT NOT NULL, seen_at INTEGER NOT NULL,
+        PRIMARY KEY (session_key, dedupe_key)
+      );
+      CREATE INDEX IF NOT EXISTS usage_seen_seen_at ON usage_seen(seen_at);
+      CREATE TABLE IF NOT EXISTS session_usage (
+        session_key TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+        PRIMARY KEY (session_key, model)
+      );
+      CREATE INDEX IF NOT EXISTS session_usage_last_at ON session_usage(last_at);
     `);
     const columns = new Set((this.sqlite.query("PRAGMA table_info(sessions)").all() as { name: string }[]).map(c => c.name));
     const replyColumns = new Set((this.sqlite.query("PRAGMA table_info(replies)").all() as { name: string }[]).map(c => c.name));
@@ -427,6 +468,60 @@ export class DashDB {
     if (this.topicsEnabled && storedRules === undefined) this.setSetting("projects.rules", JSON.stringify(initialSeed));
   }
   close() { this.sqlite.close(); }
+  /** Stores one usage request in one transaction; only a key not seen before for its session adds to the totals. */
+  storeUsage(records: readonly (UsageRecord & { sessionKey: string })[], at: number): { counted: number; repeats: number; touched: string[] } {
+    return this.sqlite.transaction(() => {
+      let counted = 0, repeats = 0;
+      const touched = new Set<string>();
+      const seen = this.sqlite.query("INSERT OR IGNORE INTO usage_seen (session_key,dedupe_key,seen_at) VALUES (?,?,?)");
+      const hasRow = this.sqlite.query("SELECT 1 FROM session_usage WHERE session_key=? AND model=?");
+      const namedRows = this.sqlite.query("SELECT COUNT(*) AS n FROM session_usage WHERE session_key=? AND model!='other'");
+      const add = this.sqlite.query(`INSERT INTO session_usage (session_key,model,requests,input_tokens,output_tokens,
+          cache_read_tokens,cache_creation_tokens,cost_micros,first_at,last_at) VALUES (?,?,1,?,?,?,?,?,?,?)
+        ON CONFLICT(session_key,model) DO UPDATE SET requests=requests+1,
+          input_tokens=MIN(input_tokens+excluded.input_tokens,${USAGE_TOTAL_MAX}),
+          output_tokens=MIN(output_tokens+excluded.output_tokens,${USAGE_TOTAL_MAX}),
+          cache_read_tokens=MIN(cache_read_tokens+excluded.cache_read_tokens,${USAGE_TOTAL_MAX}),
+          cache_creation_tokens=MIN(cache_creation_tokens+excluded.cache_creation_tokens,${USAGE_TOTAL_MAX}),
+          cost_micros=MIN(cost_micros+excluded.cost_micros,${USAGE_TOTAL_MAX}),
+          last_at=excluded.last_at`);
+      for (const record of records) {
+        if (seen.run(record.sessionKey, record.dedupeKey, at).changes === 0) { repeats++; continue; }
+        const model = hasRow.get(record.sessionKey, record.model) ||
+          n((namedRows.get(record.sessionKey) as Row).n) < USAGE_MAX_MODELS ? record.model : "other";
+        add.run(record.sessionKey, model, record.inputTokens, record.outputTokens, record.cacheReadTokens,
+          record.cacheCreationTokens, record.costMicros, at, at);
+        counted++;
+        touched.add(record.sessionKey);
+      }
+      return { counted, repeats, touched: [...touched] };
+    })();
+  }
+  /** Expires and bounds usage rows on the sweep. Returns the rows deleted by the two size bounds. */
+  pruneUsage(now: number): number {
+    // Reads first: a sweep with nothing to prune takes no write lock.
+    const expiredKey = this.sqlite.query("SELECT 1 FROM usage_seen WHERE seen_at < ? LIMIT 1").get(now - USAGE_RETENTION_MS);
+    const keysOver = n((this.sqlite.query("SELECT COUNT(*) AS n FROM usage_seen").get() as Row).n) > USAGE_MAX_KEYS;
+    const expiredUsage = this.sqlite.query("SELECT 1 FROM session_usage WHERE last_at < ? AND session_key NOT IN (SELECT key FROM sessions) LIMIT 1")
+      .get(now - USAGE_RETENTION_MS);
+    const unknownOver = n((this.sqlite.query(`SELECT COUNT(DISTINCT session_key) AS n FROM session_usage
+      WHERE session_key NOT IN (SELECT key FROM sessions)`).get() as Row).n) > USAGE_MAX_UNKNOWN_SESSIONS;
+    if (!expiredKey && !keysOver && !expiredUsage && !unknownOver) return 0;
+    return this.sqlite.transaction(() => {
+      let pruned = 0;
+      this.sqlite.query("DELETE FROM usage_seen WHERE seen_at < ?").run(now - USAGE_RETENTION_MS);
+      const keys = n((this.sqlite.query("SELECT COUNT(*) AS n FROM usage_seen").get() as Row).n);
+      if (keys > USAGE_MAX_KEYS) pruned += this.sqlite.query(`DELETE FROM usage_seen WHERE rowid IN (
+        SELECT rowid FROM usage_seen WHERE seen_at < ? ORDER BY seen_at, rowid LIMIT ?)`)
+        .run(now - USAGE_KEY_MIN_AGE_MS, keys - USAGE_MAX_KEYS).changes;
+      this.sqlite.query("DELETE FROM session_usage WHERE last_at < ? AND session_key NOT IN (SELECT key FROM sessions)")
+        .run(now - USAGE_RETENTION_MS);
+      pruned += this.sqlite.query(`DELETE FROM session_usage WHERE session_key IN (
+        SELECT session_key FROM session_usage WHERE session_key NOT IN (SELECT key FROM sessions)
+        GROUP BY session_key ORDER BY MAX(last_at) DESC, session_key LIMIT -1 OFFSET ?)`).run(USAGE_MAX_UNKNOWN_SESSIONS).changes;
+      return pruned;
+    })();
+  }
   getSetting(key: string): string | undefined {
     const row = this.sqlite.query("SELECT v FROM settings WHERE k=?").get(key) as { v: string } | null;
     return row?.v;
@@ -1550,8 +1645,10 @@ export class DashDB {
       return questions ? { id, questions } : undefined;
     } catch { return undefined; }
   }
-  private dto(row: Row): SessionDTO {
+  /** usageRows: the session's session_usage rows when the caller already read them (listSessions reads all in one query). */
+  private dto(row: Row, usageRows?: Row[]): SessionDTO {
     const key = String(row.key);
+    const usage = sessionUsage(usageRows ?? this.sqlite.query("SELECT * FROM session_usage WHERE session_key=?").all(key) as Row[]);
     const responses = this.sqlite.query("SELECT * FROM responses WHERE session_key=? ORDER BY ts DESC,id DESC LIMIT 3").all(key) as Row[];
     const unread = this.sqlite.query("SELECT COUNT(*) AS n FROM responses WHERE session_key=? AND seen=0").get(key) as Row;
     const cwd = s(row.cwd);
@@ -1582,6 +1679,7 @@ export class DashDB {
       transcriptPath: s(row.transcript_path), createdAt: n(row.created_at), lastActivity: n(row.last_activity),
       unreadCount: n(unread.n), lastResponses: responses.map((r) => this.response(r, cwd)), sessionKind: s(row.session_kind),
       turnSeq:n(row.turn_seq),
+      ...(usage ? { usage } : {}),
     };
   }
   getSession(key: string): SessionDTO | null { const row = this.getRow(key); return row ? this.dto(row) : null; }
@@ -1592,7 +1690,13 @@ export class DashDB {
   }
   listSessions(headless = false, ended = false): SessionDTO[] {
     const rows = this.sqlite.query("SELECT * FROM sessions WHERE (?=1 OR interactive=1) AND (?=1 OR status!='ended') ORDER BY last_activity DESC").all(headless ? 1 : 0, ended ? 1 : 0) as Row[];
-    return rows.map((r) => this.dto(r));
+    const usage = new Map<string, Row[]>();
+    if (rows.length) for (const row of this.sqlite.query(`SELECT * FROM session_usage WHERE session_key IN
+      (SELECT key FROM sessions WHERE (?=1 OR interactive=1) AND (?=1 OR status!='ended'))`).all(headless ? 1 : 0, ended ? 1 : 0) as Row[]) {
+      const key = String(row.session_key);
+      usage.set(key, [...usage.get(key) ?? [], row]);
+    }
+    return rows.map((r) => this.dto(r, usage.get(String(r.key)) ?? []));
   }
   search(options: SearchOptions): SearchPage | null {
     const signature = createHash("sha256").update(JSON.stringify({

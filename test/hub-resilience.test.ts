@@ -201,6 +201,7 @@ test("health answers with its counters when the database cannot be read", async 
   const response = await fetch(`${base}/healthz`);
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ ok: false, rejected: 0, malformed: 1, ingestFailed: 0, uptimeSec: 0,
+    usage: { requests: 0, stored: 0, refused: 0, invalid: 0, failed: 0, records: 0, repeats: 0, skipped: 0, pruned: 0, lastAt: null },
     errors: { "health:Error:unknown": { count: 1, lastAgoSec: 0 } } });
 });
 
