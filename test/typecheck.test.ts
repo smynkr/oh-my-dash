@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EXPORT_PATHS } from "../scripts/export-public.ts";
@@ -45,6 +45,13 @@ test("a new type error fails the check and is listed with its line", () => {
   expect(problems[0]).toBe("a.ts: 1 TS2322 error, the baseline allows 0. Fix the new one:");
   expect(problems[1]).toMatch(/^  a\.ts\(1,14\): Type 'string' is not assignable to type 'number'\.$/);
   expect(problems).toHaveLength(2);
+});
+
+test("a project reached through a symlink reports the same paths as the directory itself", () => {
+  const holder = mkdtempSync(join(tmpdir(), "typecheck-link-")); dirs.push(holder);
+  const link = join(holder, "project");
+  symlinkSync(project({ "a.ts": WRONG }), link);
+  expect(check(link, {}).current).toEqual({ "a.ts": { TS2322: 1 } });
 });
 
 test("an error the baseline already holds passes, and one more of the same code in that file does not", () => {

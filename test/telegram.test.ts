@@ -114,7 +114,7 @@ const message = (text: string, overrides: Record<string, any> = {}) => ({
   chat: { id: chat, type: "private" }, ...overrides,
 });
 const dto = (status: SessionDTO["status"], overrides: Partial<SessionDTO> = {}): SessionDTO => ({
-  key: "synthetic-host|claude|session-1", host: "synthetic-host", harness: "claude", sessionId: "session-1",
+  ref: "s1", dormant: false, key: "synthetic-host|claude|session-1", host: "synthetic-host", harness: "claude", sessionId: "session-1",
   displayName: "Project <one>", project: "project", status, needsReason: status === "needs_input" ? "question" : undefined,
   needsText: status === "needs_input" ? "Can I use <this> & that?" : undefined, backgroundPending: false,
   interactive: true, alive: true, createdAt: 1, lastActivity: 1, unreadCount: 0, lastResponses: [], turnSeq: 0, ...overrides,
@@ -4130,6 +4130,19 @@ describe("Telegram compose, pick and Ideas", () => {
     expect(rows).toEqual([["intake-5a", "message", "exact text"], ["Dash Board", "message", "prefix text"], ["Dash Board", "message", "variant text"]]);
     await apiSettled(() => f.bot.sent.length === 3);
     expect(f.bot.sent[0]!.text).toBe("📨 Queued for <b>intake-5a</b> · synthetic-host");
+  });
+
+  test("/to <ref> queues for the session with that short reference, in either letter case", async () => {
+    const f = await pairedFixture({ repliesEnabled: true });
+    const first = seedAt(f.db, "a", "your_turn", 3, "intake-5a");
+    const second = seedAt(f.db, "b", "your_turn", 2, "Dash Board");
+    expect([first.ref, second.ref]).toEqual(["s1", "s2"]);
+    f.bot.enqueue(message(`/to ${second.ref.toUpperCase()} upper text`));
+    f.bot.enqueue(message(`/to ${first.ref} lower text`, { message_id: 11 }));
+    await eventually(() => f.db.queuedReplies().length === 2);
+    const rows = f.db.queuedReplies().map(r => [f.db.getSession(r.sessionKey)!.displayName, r.kind, r.text]);
+    expect(rows).toEqual([["Dash Board", "message", "upper text"], ["intake-5a", "message", "lower text"]]);
+    await apiSettled(() => f.bot.sent.length === 2);
   });
 
   test("/to shows a picker of the matches, the full picker, the ended refusal, and usage", async () => {

@@ -80,6 +80,7 @@ test("loading sessions finds each row's previous session by key once, and still 
     byId,
     prunePicks: noop, refreshSessionFilters: noop, renderSessions: noop, renderPinnedSessions: noop,
     syncIdeaSessions: noop, refreshVisibleReplyLists: noop, historicalReading: noop, startHistoricalResponse: noop,
+    dormantWanted: () => false,
   }) as () => Promise<boolean>;
   expect(await refresh()).toBe(true);
   // Keys: one per session when the previous list is keyed, one per row when it is read. The old find-per-row made this about N²/2.

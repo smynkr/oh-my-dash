@@ -241,7 +241,7 @@ test("a route that throws answers with a plain status, counts the failure and se
   const quiet = console.error;
   console.error = () => {};
   try {
-    app.db.listSessions = () => { throw new Error("synthetic route failure /synthetic/source/path"); };
+    app.db.currentSessions = () => { throw new Error("synthetic route failure /synthetic/source/path"); };
     const failed = await fetch(`${base}/api/sessions`);
     expect(failed.status).toBe(500);
     expect(failed.headers.get("content-type")).toContain("application/json");
@@ -249,7 +249,7 @@ test("a route that throws answers with a plain status, counts the failure and se
     expect(JSON.parse(failedBody)).toEqual({ error: "internal error" });
     expect(failedBody).not.toContain("synthetic");
 
-    app.db.listSessions = () => { throw Object.assign(new Error("synthetic disk full"), { name: "SQLiteError", code: "SQLITE_FULL" }); };
+    app.db.currentSessions = () => { throw Object.assign(new Error("synthetic disk full"), { name: "SQLiteError", code: "SQLITE_FULL" }); };
     const full = await fetch(`${base}/api/sessions`);
     expect(full.status).toBe(503);
     expect(await full.json()).toEqual({ error: "unavailable" });

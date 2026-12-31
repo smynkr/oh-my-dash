@@ -59,7 +59,7 @@ function fixture(options: {
   let now = 1_000;
   const sessionKey = "host|claude|session";
   let session: SessionDTO = {
-    key: sessionKey, host: "host", harness: "claude", sessionId: "session", displayName: "synthetic",
+    ref: "s1", dormant: false, key: sessionKey, host: "host", harness: "claude", sessionId: "session", displayName: "synthetic",
     project: "project", status: "needs_input", needsReason: "question", pendingQuestionId: "inv-1",
     backgroundPending: false, interactive: true, alive: true, createdAt: 0, lastActivity: now,
     unreadCount: 0, lastResponses: [], turnSeq: 5,

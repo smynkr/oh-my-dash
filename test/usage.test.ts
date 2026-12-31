@@ -293,7 +293,7 @@ test("11: the same request id under two hosts counts once for each", async () =>
   await postRemote(envelope([record(apiAttrs())]), { "X-Dash-Host": "remote-box" });
   await postRemote(envelope([record(apiAttrs())]), { "X-Dash-Host": "remote-box" });
   expect(rows().map(row => [row.session_key, row.requests])).toEqual([
-    [localKey(), 1], ["remote-box|claude|sess-test-1", 1]].sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+    [localKey(), 1], ["remote-box|claude|sess-test-1", 1]].sort((a, b) => a[0]! < b[0]! ? -1 : 1)); // by code unit, as SQLite orders the keys: the host name may be capitalised
 });
 
 test("12: usage sends nothing to Telegram and leaves sessions and events unchanged", async () => {
