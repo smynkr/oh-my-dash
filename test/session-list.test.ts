@@ -486,3 +486,17 @@ test("Brief me leaves out dormant sessions, but not a pinned one or one with a p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the list says which session and response were newest when it was read, whether or not they are in it", async () => {
+  setup();
+  expect(await getJson("/api/sessions")).toMatchObject({ newest: { session: 0, response: 0 } });
+  const key = quietSession("newest");
+  await markSeen(key);
+  const before = await getJson("/api/sessions");
+  expect(before.sessions).toEqual([]);
+  const { session } = await getJson(`/api/sessions/${enc(key)}`);
+  expect(before.newest).toEqual({ session: Number(session.ref.slice(1)), response: session.lastResponses[0].id });
+  // What arrives later is numbered higher, even with an earlier timestamp.
+  record(app!.db, "newest", nowMs - 1, "response", { text: "synthetic later reply" });
+  expect((await getJson(`/api/sessions/${enc(key)}`)).session.lastResponses[0].id).toBeGreaterThan(before.newest.response);
+});

@@ -231,23 +231,26 @@ class FakeEventSource {
   close() {}
 }
 
-function streamHarness(sessions: Array<Record<string, any>>, dormantRequested: boolean) {
-  const state = { sessions, dormantRequested, dormantHidden: 0, source: null as unknown, repliesEnabled: false, priorStatus: new Map<string, string>() };
-  const patched: unknown[] = [];
-  const names = ["EventSource", "state", "consoleState", "autopilotUi", "ideasState", "consolePreferences", "recordCapabilityReceipt",
-    "scheduleSourcesRefresh", "notificationPreference", "notify", "prunePicks", "refreshSessionFilters", "patchSessionCard",
-    "prependTimelineResponses", "renderPinnedSessions", "syncIdeaSessions", "historicalReading", "fetchReadPosition",
-    "loadAutopilotSession", "acceptConsolePreferences", "updateConsolePinButtons", "renderConsolePreferences",
-    "loadConsolePreferencesRemote", "resyncSessions", "refreshTelegram", "refreshAutopilot", "refreshIdeas", "loadTimeline",
-    "setConnection", "paintIdeasBadge", "refreshReplyList", "renderSessions", "refreshVisibleReplyLists"];
-  const values: unknown[] = [FakeEventSource, state, { historicalTarget: null, reading: new Map(), selectedKey: "" },
-    { sessions: new Map() }, { open: 0 }, { pins: [] }, noop, noop, () => false, noop, noop, noop,
-    (dto: unknown, prior: unknown) => { patched.push([dto, prior]); }, noop, noop, noop, () => null, noop, noop, noop,
-    noop, noop, noop, noop, noop, noop, noop, noop, noop, noop, noop, noop, noop];
-  const connect = load(`${helpers}\n${slice("  function connect() {", "  function notificationPreference(which)")}\nreturn connect;`, names, values) as () => void;
+// The stream fixture is s5; the list was read when the hub's newest session was s9 and its newest response 100.
+const NEWEST = { session: 9, response: 100 };
+function streamHarness(sessions: Array<Record<string, any>>, dormantRequested: boolean, dormantHidden = 0) {
+  const state = { sessions, dormantRequested, dormantHidden, newest: NEWEST, source: null as unknown, repliesEnabled: false, priorStatus: new Map<string, string>() };
+  const patched: unknown[] = [], notices: string[] = [], calls = { loads: 0 };
+  const deps: Record<string, unknown> = {
+    EventSource: FakeEventSource, state, consoleState: { historicalTarget: null, reading: new Map(), selectedKey: "" },
+    autopilotUi: { sessions: new Map() }, ideasState: { open: 0 }, consolePreferences: { pins: [] },
+    notificationPreference: () => true, notify: (name: string, text: string) => { notices.push(`${name}: ${text}`); },
+    patchSessionCard: (dto: unknown, prior: unknown) => { patched.push([dto, prior]); }, historicalReading: () => null,
+    loadSessions: async () => { calls.loads++; return true; },
+  };
+  for (const name of ["recordCapabilityReceipt", "scheduleSourcesRefresh", "prunePicks", "refreshSessionFilters", "prependTimelineResponses",
+    "renderPinnedSessions", "syncIdeaSessions", "fetchReadPosition", "loadAutopilotSession", "acceptConsolePreferences", "updateConsolePinButtons",
+    "renderConsolePreferences", "loadConsolePreferencesRemote", "resyncSessions", "refreshTelegram", "refreshAutopilot", "refreshIdeas", "loadTimeline",
+    "setConnection", "paintIdeasBadge", "refreshReplyList", "renderSessions", "refreshVisibleReplyLists"]) deps[name] = noop;
+  const connect = load(`${helpers}\n${slice("  function connect() {", "  function notificationPreference(which)")}\nreturn connect;`, Object.keys(deps), Object.values(deps)) as () => void;
   connect();
   const handler = FakeEventSource.last!.handlers.get("session")!;
-  return { state, patched, deliver: (dto: Record<string, unknown>) => handler({ data: JSON.stringify(dto) }) };
+  return { state, patched, notices, calls, deliver: (dto: Record<string, unknown>) => handler({ data: JSON.stringify(dto) }) };
 }
 const streamed = (overrides: Record<string, unknown> = {}) => ({
   key: "synthetic-host|claude|streamed", ref: "s5", displayName: "Streamed", status: "your_turn", dormant: true,
@@ -273,6 +276,38 @@ test("a session that woke up is added even though it is no longer dormant", () =
   harness.deliver(streamed({ dormant: false }));
   expect(harness.patched.length).toBe(1);
   expect(harness.state.sessions.map(s => s.key)).toEqual(["synthetic-host|claude|streamed"]);
+});
+
+test("a session left out of the list notifies when its first update already waits on the user, and the count is read again", () => {
+  const harness = streamHarness([], false, 3);
+  harness.deliver(streamed({ dormant: false, status: "needs_input" }));
+  expect(harness.notices).toEqual(["Streamed: Needs your input"]);
+  expect(harness.calls.loads).toBe(1);
+  // The next update has a copy to compare with, so it neither repeats the notice nor loads again.
+  harness.deliver(streamed({ dormant: false, status: "needs_input" }));
+  expect(harness.notices.length).toBe(1);
+  expect(harness.calls.loads).toBe(1);
+});
+
+test("a session left out of the list notifies for a response newer than the list, not for one it already had", () => {
+  const old = { id: 100, ts: 2, text: "old" }, fresh = { id: 101, ts: 1, text: "new" };
+  const waking = streamHarness([], false, 1);
+  waking.deliver(streamed({ dormant: false, lastResponses: [fresh, old] }));
+  expect(waking.notices).toEqual(["Streamed: New response"]);
+  const prompted = streamHarness([], false, 1);
+  prompted.deliver(streamed({ dormant: false, status: "working", lastResponses: [old] }));
+  expect(prompted.notices).toEqual([]);
+  expect(prompted.patched.length).toBe(1);
+});
+
+test("a session created after the list, a headless one, or one still dormant does not count as left out", () => {
+  for (const overrides of [{ ref: "s10" }, { interactive: false }, { dormant: true }]) {
+    const harness = streamHarness([], false, 1);
+    harness.deliver(streamed({ dormant: false, status: "needs_input", ...overrides }));
+    expect(harness.patched.length).toBe(1);
+    expect(harness.notices).toEqual([]);
+    expect(harness.calls.loads).toBe(0);
+  }
 });
 
 // ---- validConsoleConfig ----

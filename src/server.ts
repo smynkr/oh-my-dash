@@ -1651,7 +1651,7 @@ export function createDashServer(options: ServerOptions = {}) {
       const on = (name: string) => url.searchParams.get(name) === "1";
       const { sessions, dormantHidden } = on("dormant") ? { sessions: db.listSessions(on("headless"), on("ended")), dormantHidden: 0 }
         : db.currentSessions(on("headless"), on("ended"), keptKeys());
-      return json({ sessions: sessions.map(session => { const full = withCapabilities(session); return on("brief") ? briefSession(full) : full; }), dormantHidden });
+      return json({ sessions: sessions.map(session => { const full = withCapabilities(session); return on("brief") ? briefSession(full) : full; }), dormantHidden, newest: db.newest() });
     }
     const sessionMatch = request.method === "GET" && path.match(/^\/api\/sessions\/([^/]+)$/);
     if (sessionMatch) {

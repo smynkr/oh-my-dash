@@ -4,7 +4,7 @@
   const $ = (selector) => document.querySelector(selector);
   const sessionsNode = $('#sessions');
   const timelineNode = $('#timeline');
-  const state = { dormantHidden: 0, dormantRequested: false, extraKey: '', sessions: [], timeline: [], before: null, timelineDone: false, timelineLoading: false, expanded: new Set(), priorStatus: new Map(), view: 'console', source: null, drafts: new Map(), replyStates: new Map(), replyFetchVersion: new Map(), replyNotices: new Map(), replyPending: new Set(), cancelPending: new Set(), replyRefreshTimers: new Map(), replyRefreshUntil: new Map(), picks: new Map(), capabilityFetchVersion: new Map(), capabilityRefreshPending: new Set(), capabilityRefreshNotice: new Map(), repliesEnabled: false };
+  const state = { newest: { session: 0, response: 0 }, dormantHidden: 0, dormantRequested: false, extraKey: '', sessions: [], timeline: [], before: null, timelineDone: false, timelineLoading: false, expanded: new Set(), priorStatus: new Map(), view: 'console', source: null, drafts: new Map(), replyStates: new Map(), replyFetchVersion: new Map(), replyNotices: new Map(), replyPending: new Set(), cancelPending: new Set(), replyRefreshTimers: new Map(), replyRefreshUntil: new Map(), picks: new Map(), capabilityFetchVersion: new Map(), capabilityRefreshPending: new Set(), capabilityRefreshNotice: new Map(), repliesEnabled: false };
   const autopilotUi = { settings: null, sessions: new Map(), loading: new Set(), decisions: [], metrics: null, drafts: new Map() };
   const draftRecovery = { enabled: false, error: '', entries: new Map(), recovered: new Set(), expired: new Set(), timer: null };
   const draftStorageKey = 'dash.reply-drafts.v1', draftLifetime = 30 * 60_000;
@@ -3869,6 +3869,7 @@
     if (extra) rows.push(extra);
     state.extraKey = extra ? selected : '';
     if (consoleState.loadingKey === selected) consoleState.loadingKey = '';
+    state.newest = payload.newest || { session: 0, response: 0 };
     state.dormantHidden = Number(payload.dormantHidden) || 0;
     if (includeAll) {
       consoleState.allSessions = new Map(rows.map(session => [responseKey(session), session]));
@@ -4227,9 +4228,12 @@
     });
     source.addEventListener('session',event=>{ try {
       const dto=JSON.parse(event.data); recordCapabilityReceipt(dto?.capabilities); scheduleSourcesRefresh(); const key=responseKey(dto), i=state.sessions.findIndex(s=>responseKey(s)===key), previous=i<0?null:state.sessions[i];
-      if(previous && statusOf(previous)!=='needs_input' && statusOf(dto)==='needs_input' && notificationPreference('needs')) notify(nameOf(dto),'Needs your input');
+      // A session the hub already knew when it sent the list, but left out, had nothing waiting: whatever waits now is new.
+      // The hub's own numbers say what came later, so clocks that disagree do not matter.
+      const woke = !previous && !dto.dormant && dto.interactive !== false && Number(String(dto.ref).slice(1)) <= state.newest.session;
+      if((previous ? statusOf(previous)!=='needs_input' : woke) && statusOf(dto)==='needs_input' && notificationPreference('needs')) notify(nameOf(dto),'Needs your input');
       const oldIds=new Set(responsesOf(previous||{}).map(r=>String(byId(r,'id'))));
-      if(previous && notificationPreference('response') && responsesOf(dto).some(r=>!oldIds.has(String(byId(r,'id'))))) notify(nameOf(dto),'New response');
+      if((previous || woke) && notificationPreference('response') && responsesOf(dto).some(r=>!oldIds.has(String(byId(r,'id'))) && (previous || Number(byId(r,'id'))>state.newest.response))) notify(nameOf(dto),'New response');
       state.priorStatus.set(key,statusOf(dto));
       // The hub's count already covers a dormant session it left out of the list; adding it here would count it twice.
       if(i>=0) state.sessions[i]=dto; else if(!dto.dormant || state.dormantRequested) state.sessions.push(dto);
@@ -4244,6 +4248,8 @@
       renderPinnedSessions(); syncIdeaSessions();
       if (key === consoleState.selectedKey) fetchReadPosition(key, consoleState.selectionVersion);
       if (autopilotUi.sessions.has(key)) void loadAutopilotSession(key);
+      // It may have been one of the dormant sessions the hub counted, so the count is read again.
+      if (woke && state.dormantHidden) loadSessions().catch(() => {});
     } catch {} });
     source.addEventListener('sources',()=>scheduleSourcesRefresh());
     source.addEventListener('identity',event=>{ try { const dto=JSON.parse(event.data); recordCapabilityReceipt(dto?.capabilities); } catch {} scheduleSourcesRefresh(); });

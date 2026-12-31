@@ -1733,6 +1733,11 @@ export class DashDB {
     const shown = rows.filter(row => !bool(row.dormant) || kept.has(String(row.key)));
     return { sessions: this.listed(shown, headless, ended), dormantHidden: rows.length - shown.length };
   }
+  /** The highest session and response numbers so far. Both only grow, so anything numbered higher came later. */
+  newest(): { session: number; response: number } {
+    const row = this.sqlite.query("SELECT (SELECT MAX(ref) FROM session_refs) AS session,(SELECT MAX(id) FROM responses) AS response").get() as Row;
+    return { session: n(row.session), response: n(row.response) };
+  }
   private sessionRows(headless: boolean, ended: boolean): Row[] {
     return this.sqlite.query(`SELECT ${SESSION_COLUMNS} FROM sessions s WHERE (?=1 OR s.interactive=1) AND (?=1 OR s.status!='ended')
       ORDER BY s.last_activity DESC`).all(this.now() - DORMANT_AFTER_MS, headless ? 1 : 0, ended ? 1 : 0) as Row[];
