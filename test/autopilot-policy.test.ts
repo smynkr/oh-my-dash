@@ -8,7 +8,7 @@ import {
 
 const decisionText = "Which database?\n**A (recommended):** Postgres\n**B:** SQLite";
 const session: SessionDTO = {
-  key: "host|claude|synthetic", host: "host", harness: "claude", sessionId: "synthetic", displayName: "synthetic",
+  ref: "s1", dormant: false, key: "host|claude|synthetic", host: "host", harness: "claude", sessionId: "synthetic", displayName: "synthetic",
   project: "project", status: "your_turn", backgroundPending: false, interactive: true, alive: true,
   createdAt: 0, lastActivity: 0, unreadCount: 0, lastResponses: [], turnSeq: 5,
 };

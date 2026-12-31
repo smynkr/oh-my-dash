@@ -288,7 +288,7 @@ describe("output search API", () => {
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ key: first.key, responseId: first.id, match: "response" });
     expect(Object.keys(results[0]).sort()).toEqual([
-      "accountAlias", "displayName", "excerpt", "harness", "host", "key", "match", "project", "responseId", "ts",
+      "accountAlias", "displayName", "excerpt", "harness", "host", "key", "match", "project", "ref", "responseId", "ts",
     ]);
     expect(results[0].excerpt.length).toBeLessThanOrEqual(400);
     expect(results[0].excerpt).toContain("Needle%_");

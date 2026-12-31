@@ -39,6 +39,13 @@ test("exports code paths, keeps the public identity and public-owned docs, and d
   expect(changed.some(line => line.endsWith("src/gone.ts"))).toBe(true);
 });
 
+test("the agent skill under skills/ is exported with the code", async () => {
+  const dash = await repo({ ".export-deny": "secret-host\n", "skills/dash/SKILL.md": "---\nname: dash\n---\nRead-only.\n", "src/a.ts": "export {};\n", "package.json": pkg({ name: "dash-private" }) });
+  const omd = await repo({ "src/a.ts": "old\n", "package.json": pkg({ name: "oh-my-dash" }) });
+  await exportPublic({ ...parseArgs(["--target", omd]), repo: dash });
+  expect(await readFile(join(omd, "skills/dash/SKILL.md"), "utf8")).toBe("---\nname: dash\n---\nRead-only.\n");
+});
+
 test("a private identifier or tailnet address blocks the export before the target is touched", async () => {
   // The tailnet-range address is assembled at runtime so this file passes its own export check.
   for (const leak of ["const hub = 'Secret-Host.example';\n", `const peer = '${["100", "101", "2", "3"].join(".")}';\n`]) {

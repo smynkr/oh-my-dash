@@ -9,6 +9,8 @@ export interface ConsoleViewConfig {
   status: "" | "needs_input" | "your_turn" | "working" | "ended" | "unread" | "unknown";
   headless: boolean;
   ended: boolean;
+  /** Present only when true, so views saved before dormant sessions were hidden stay valid. */
+  dormant?: true;
   group: "" | "project" | "host" | "account" | "harness";
   density: "compact" | "comfortable";
   columns: Array<"project" | "host" | "account" | "harness" | "age">;
@@ -56,7 +58,7 @@ function parseName(value: unknown): string | undefined {
 }
 
 function parseConfig(value: unknown): ConsoleViewConfig | undefined {
-  if (!isRecord(value) || !hasOnlyKeys(value, CONFIG_FIELDS) || CONFIG_FIELDS.some(field => !Object.hasOwn(value, field))) return undefined;
+  if (!isRecord(value) || !hasOnlyKeys(value, [...CONFIG_FIELDS, "dormant"]) || CONFIG_FIELDS.some(field => !Object.hasOwn(value, field))) return undefined;
   if (typeof value.search !== "string" || value.search.length > 1024 ||
     typeof value.host !== "string" || value.host.length > 1024 ||
     !(value.project === null || (typeof value.project === "string" && value.project.length <= 1024)) ||
@@ -64,6 +66,7 @@ function parseConfig(value: unknown): ConsoleViewConfig | undefined {
     !(HARNESS as readonly unknown[]).includes(value.harness) ||
     !(STATUSES as readonly unknown[]).includes(value.status) ||
     typeof value.headless !== "boolean" || typeof value.ended !== "boolean" ||
+    (value.dormant !== undefined && typeof value.dormant !== "boolean") ||
     !(GROUPS as readonly unknown[]).includes(value.group) ||
     !(DENSITIES as readonly unknown[]).includes(value.density) ||
     !Array.isArray(value.columns) || value.columns.some(column => !(COLUMNS as readonly unknown[]).includes(column)) ||
@@ -77,6 +80,7 @@ function parseConfig(value: unknown): ConsoleViewConfig | undefined {
     status: value.status as ConsoleViewConfig["status"],
     headless: value.headless,
     ended: value.ended,
+    ...(value.dormant ? { dormant: true as const } : {}),
     group: value.group as ConsoleViewConfig["group"],
     density: value.density as ConsoleViewConfig["density"],
     columns: [...value.columns] as ConsoleViewConfig["columns"],
@@ -164,6 +168,11 @@ function parseAction(value: unknown):
 
 export function getConsolePreferences(store: ConsolePreferencesStore): ConsolePreferences {
   return parseStoredPreferences(store.getSetting(SETTING_KEY));
+}
+
+/** The pinned session keys, or none when the stored preferences cannot be read: a session list must not fail over them. */
+export function pinnedKeys(store: ConsolePreferencesStore): string[] {
+  try { return getConsolePreferences(store).pins; } catch { return []; }
 }
 
 export function applyConsolePreferencesAction(

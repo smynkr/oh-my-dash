@@ -7,7 +7,7 @@
 // An error in the compiler's configuration (one reported without a file, or against a .json file such as tsconfig.json)
 // always fails the check and the baseline cannot accept it: a broken configuration can hide errors that are still there.
 // Limit: errors are counted, not identified. Replacing one error with another of the same code in the same file passes.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export type Baseline = Record<string, Record<string, number>>;
@@ -72,10 +72,15 @@ export function lowered(baseline: Baseline, current: Baseline): Baseline {
   return result;
 }
 
-/** Runs the compiler on the project in `project` (a directory with a tsconfig.json). Paths in its output are relative to that directory. */
+/**
+ * Runs the compiler on the project in `project` (a directory with a tsconfig.json). Paths in its output are relative to that directory.
+ * The directory is resolved first: through a symlink (macOS's own temporary directory is one) the compiler's working directory
+ * and `-p` would name it differently, and every path would come out as a `../../` climb that matches no baseline entry.
+ */
 export function runCompiler(project: string, compiler = COMPILER): { exitCode: number | null; output: string } {
   try {
-    const run = Bun.spawnSync([process.execPath, compiler, "-p", project, "--pretty", "false"], { cwd: project, stdout: "pipe", stderr: "pipe" });
+    const directory = realpathSync(project);
+    const run = Bun.spawnSync([process.execPath, compiler, "-p", directory, "--pretty", "false"], { cwd: directory, stdout: "pipe", stderr: "pipe" });
     return { exitCode: run.exitCode, output: `${run.stdout.toString()}${run.stderr.toString()}` };
   } catch (error) { return { exitCode: null, output: error instanceof Error ? error.message : String(error) }; }
 }

@@ -177,6 +177,7 @@ export function createApprovals(options: {
         if (approval.key === key && live(approval) && approval.createdAt < before) { end(approval, "resolved"); count++; }
       return count;
     },
+    pendingKeys(): string[] { return [...approvals.values()].filter(isPending).map(approval => approval.key); },
     pendingFor(key: string): ApprovalDTO[] {
       return [...approvals.values()].filter(approval => approval.key === key && isPending(approval))
         .sort((left, right) => left.createdAt - right.createdAt).map(toDTO);

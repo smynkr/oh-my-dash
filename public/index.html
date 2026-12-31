@@ -89,6 +89,7 @@
       <label class="session-filter">State <select id="status-filter"><option value="">All states</option><option value="needs_input">Needs you</option><option value="unread">Unread</option><option value="working">Working</option><option value="your_turn">Your turn</option><option value="ended">Ended</option><option value="unknown">Unknown</option></select></label>
       <label class="check-label"><input id="headless-filter" type="checkbox"> Show headless</label>
       <label class="check-label" id="ended-filter-label"><input id="ended-filter" type="checkbox"> Show ended</label>
+      <label class="check-label" id="dormant-filter-label" title="Sessions with no activity for 7 days and nothing waiting: no unread response, open question or queued message"><input id="dormant-filter" type="checkbox"> Show dormant</label>
       <button id="clear-filters" type="button" class="button button-secondary">Clear filters</button>
     </div>
     <p id="filter-summary" class="filter-summary session-filter" role="status"></p>
@@ -99,7 +100,7 @@
         <span class="output-search-summary-help">Retained responses · 25 per page</span>
       </summary>
       <section id="output-search-panel" class="output-search-panel" aria-label="Search retained output">
-        <p class="output-search-note">Search only retained response text and session identity metadata; reply text and transcript files aren't searched. Project, Machine, Account, Harness, Show headless and Show ended above apply here. Session-search text and State do not filter output results.</p>
+        <p class="output-search-note">Search only retained response text and session identity metadata; reply text and transcript files aren't searched. Project, Machine, Account, Harness, Show headless and Show ended above apply here; dormant sessions are always searched. Session-search text and State do not filter output results.</p>
         <form id="output-search-form" class="output-search-form">
           <label for="output-search-query">Search retained responses
             <input id="output-search-query" type="search" maxlength="256" autocomplete="off" placeholder="A phrase from a response">

@@ -27,7 +27,20 @@ const bool = (v: unknown) => !!n(v);
 // Backfill and timeout must both clear old process evidence so the next heartbeat publishes recovery.
 const ompStaleFields = "omp_stale_status=status,status='ended',alive=0,pid=NULL,dead_since=?";
 
+/** A session with no activity for this long, and nothing waiting, is dormant. Dormancy is computed on read and never stored. */
+export const DORMANT_AFTER_MS = 7 * 86_400_000;
+/**
+ * A session's row, its short reference, and whether it is dormant. The one `?` is the time before which a session counts as quiet.
+ * A session that is working, waiting on input, unread, or has a message on its way is never dormant, however old it is.
+ */
+const SESSION_COLUMNS = `s.*,(SELECT 's'||ref FROM session_refs WHERE session_key=s.key) AS ref,
+  (COALESCE(s.omp_stale_status,s.status) IN ('your_turn','unknown') AND s.background_pending=0 AND s.last_activity<?
+    AND NOT EXISTS (SELECT 1 FROM responses WHERE session_key=s.key AND seen=0)
+    AND NOT EXISTS (SELECT 1 FROM replies WHERE session_key=s.key AND state IN ('queued','leased'))) AS dormant`;
 export interface SessionDTO {
+  /** Short permanent name, such as `s1042`: for people and agents to say. Writes still go by `key`. */
+  ref: string;
+  dormant: boolean;
   key: string; host: string; harness: Harness; sessionId: string; cwd?: string; title?: string;
   displayName: string; project: string; status: Status; needsReason?: string; needsText?: string;
   stale?: boolean;
@@ -74,7 +87,7 @@ type ResponseSeenResult =
   | { kind: "stale" }
   | { kind: "ok"; session: SessionDTO; readPosition: ReadPosition };
 export interface SearchResult {
-  key: string; responseId: number | null; ts: number; displayName: string; host: string; harness: Harness;
+  key: string; ref: string; responseId: number | null; ts: number; displayName: string; host: string; harness: Harness;
   accountAlias: string | null; project: string; excerpt: string; match: "response" | "identity";
 }
 export interface SearchPage { results: SearchResult[]; nextCursor: string | null }
@@ -215,8 +228,10 @@ export class DashDB {
   private readonly decisionsEnabled: boolean;
   private readonly judgeEnabled: boolean;
   private projectRulesState: ProjectRulesState = { rules: cloneRules(SEED_PROJECT_RULES), errors: [] };
-  constructor(path: string, { topicsEnabled = false, decisionsEnabled = false, judgeEnabled = false }:
-    { topicsEnabled?: boolean; decisionsEnabled?: boolean; judgeEnabled?: boolean } = {}) {
+  private readonly now: () => number;
+  constructor(path: string, { topicsEnabled = false, decisionsEnabled = false, judgeEnabled = false, now = Date.now }:
+    { topicsEnabled?: boolean; decisionsEnabled?: boolean; judgeEnabled?: boolean; now?: () => number } = {}) {
+    this.now = now;
     this.topicsEnabled = topicsEnabled;
     this.decisionsEnabled = decisionsEnabled;
     this.judgeEnabled = decisionsEnabled && judgeEnabled;
@@ -236,6 +251,12 @@ export class DashDB {
         codex_turn_steer INTEGER, codex_turn_interrupt INTEGER, codex_active_turn_id TEXT,
         created_at INTEGER NOT NULL, last_activity INTEGER NOT NULL
       );
+      -- One permanent number per session. A row here outlives its session, so a number is never given out twice.
+      -- The trigger tests for the row itself: an OR clause on the outer insert would override one written here.
+      CREATE TABLE IF NOT EXISTS session_refs (ref INTEGER PRIMARY KEY, session_key TEXT NOT NULL UNIQUE);
+      CREATE TRIGGER IF NOT EXISTS session_refs_assign AFTER INSERT ON sessions BEGIN
+        INSERT INTO session_refs(session_key) SELECT NEW.key WHERE NOT EXISTS (SELECT 1 FROM session_refs WHERE session_key=NEW.key);
+      END;
       CREATE TABLE IF NOT EXISTS responses (
         id INTEGER PRIMARY KEY, session_key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE,
         ts INTEGER NOT NULL, text TEXT NOT NULL, prompt TEXT, seen INTEGER NOT NULL DEFAULT 0,
@@ -416,6 +437,9 @@ export class DashDB {
         ["codex_source", "TEXT"], ["codex_app_server_owned", "INTEGER"], ["codex_version", "TEXT"], ["codex_turn_start", "INTEGER"], ["codex_turn_steer", "INTEGER"], ["codex_turn_interrupt", "INTEGER"], ["codex_active_turn_id", "TEXT"]] as const) {
         if (!columns.has(name)) this.sqlite.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${type}`);
       }
+      // Sessions from before references existed are numbered oldest first.
+      this.sqlite.exec(`INSERT INTO session_refs(session_key) SELECT key FROM sessions
+        WHERE key NOT IN (SELECT session_key FROM session_refs) ORDER BY created_at,key`);
       this.sqlite.exec(`CREATE INDEX IF NOT EXISTS omp_session_expiry ON sessions(COALESCE(omp_seen_at,last_hook_event_ts,0))
         WHERE harness='omp' AND interactive=1 AND status!='ended'`);
       if (!replyColumns.has("tg_chat_id")) this.sqlite.exec("ALTER TABLE replies ADD COLUMN tg_chat_id TEXT");
@@ -1232,7 +1256,16 @@ export class DashDB {
       accountAlias: (row.account_alias_override == null ? s(row.account_alias) : s(row.account_alias_override)) || null,
     }));
   }
-  private getRow(key: string): Row | null { return this.sqlite.query("SELECT * FROM sessions WHERE key=?").get(key) as Row | null; }
+  private getRow(key: string): Row | null {
+    return this.sqlite.query(`SELECT ${SESSION_COLUMNS} FROM sessions s WHERE s.key=?`).get(this.now() - DORMANT_AFTER_MS, key) as Row | null;
+  }
+  /** The key of the session a short reference (`s1042`, in either letter case) names, or null. */
+  keyForRef(ref: string): string | null {
+    const number = /^s([1-9]\d{0,14})$/i.exec(ref)?.[1];
+    if (!number) return null;
+    const row = this.sqlite.query("SELECT s.key FROM session_refs r JOIN sessions s ON s.key=r.session_key WHERE r.ref=?").get(Number(number)) as Row | null;
+    return row ? String(row.key) : null;
+  }
   private questionAnswered(key: string, identity: string): boolean {
     return !!this.sqlite.query("SELECT 1 FROM events WHERE session_key=? AND kind='question_answered' AND detail=? LIMIT 1")
       .get(key, JSON.stringify({ questionIdentity: identity }));
@@ -1667,7 +1700,8 @@ export class DashDB {
       activeTurnId: s(row.codex_active_turn_id) ?? null,
     };
     return {
-      key, host: String(row.host), harness: row.harness as Harness, sessionId: String(row.session_id),
+      key, ref: String(row.ref), dormant: bool(row.dormant),
+      host: String(row.host), harness: row.harness as Harness, sessionId: String(row.session_id),
       cwd, title: s(row.title), displayName: s(row.display_name_override) || s(row.display_name) || s(row.title) || (cwd ? basename(cwd) : String(row.session_id)),
       accountAlias: s(row.account_alias_override) ?? s(row.account_alias), reportedAccountAlias: s(row.account_alias),
       accountAliasOverride: s(row.account_alias_override), displayNameOverride: s(row.display_name_override),
@@ -1692,8 +1726,18 @@ export class DashDB {
       .run(displayName, accountAlias, key);
     return this.getSession(key);
   }
-  listSessions(headless = false, ended = false): SessionDTO[] {
-    const rows = this.sqlite.query("SELECT * FROM sessions WHERE (?=1 OR interactive=1) AND (?=1 OR status!='ended') ORDER BY last_activity DESC").all(headless ? 1 : 0, ended ? 1 : 0) as Row[];
+  listSessions(headless = false, ended = false): SessionDTO[] { return this.listed(this.sessionRows(headless, ended), headless, ended); }
+  /** The list without its dormant sessions, and how many were left out. A session whose key is in `keep` always stays. */
+  currentSessions(headless: boolean, ended: boolean, keep: readonly string[]): { sessions: SessionDTO[]; dormantHidden: number } {
+    const rows = this.sessionRows(headless, ended), kept = new Set(keep);
+    const shown = rows.filter(row => !bool(row.dormant) || kept.has(String(row.key)));
+    return { sessions: this.listed(shown, headless, ended), dormantHidden: rows.length - shown.length };
+  }
+  private sessionRows(headless: boolean, ended: boolean): Row[] {
+    return this.sqlite.query(`SELECT ${SESSION_COLUMNS} FROM sessions s WHERE (?=1 OR s.interactive=1) AND (?=1 OR s.status!='ended')
+      ORDER BY s.last_activity DESC`).all(this.now() - DORMANT_AFTER_MS, headless ? 1 : 0, ended ? 1 : 0) as Row[];
+  }
+  private listed(rows: Row[], headless: boolean, ended: boolean): SessionDTO[] {
     const usage = new Map<string, Row[]>();
     if (rows.length) for (const row of this.sqlite.query(`SELECT * FROM session_usage WHERE session_key IN
       (SELECT key FROM sessions WHERE (?=1 OR interactive=1) AND (?=1 OR status!='ended'))`).all(headless ? 1 : 0, ended ? 1 : 0) as Row[]) {
@@ -1717,7 +1761,9 @@ export class DashDB {
       projects[String(row.key)] = this.projectFor(row.cwd);
     }
 
+    // A reference matches only as a whole: "s3" as a substring would match hundreds of them.
     const identityFields = [
+      ["'s'||f.ref", "Reference", "ref"],
       ["s.display_name_override", "Custom name", "display_name_override"],
       ["s.display_name", "Source name", "display_name"],
       ["s.title", "Title", "title"], ["s.cwd", "Path", "cwd"], ["s.key", "Session key", "key"],
@@ -1725,7 +1771,7 @@ export class DashDB {
       ["COALESCE(s.account_alias_override,s.account_alias)", "Account", "account_alias"], ["p.project", "Project", "project"],
     ] as const;
     const identityMatch = `CASE ${identityFields.map(([field], index) =>
-      `WHEN instr(lower(COALESCE(${field},'')),lower(term.q))>0 THEN ${index + 1}`).join(" ")} ELSE 0 END`;
+      `WHEN ${index === 0 ? `lower(${field})=lower(term.q)` : `instr(lower(COALESCE(${field},'')),lower(term.q))>0`} THEN ${index + 1}`).join(" ")} ELSE 0 END`;
     const responseMatch = "instr(lower(COALESCE(r.text,'')),lower(term.q))>0";
     const matchPosition = "instr(lower(r.text),lower(term.q))";
     const excerptStart = `max(1,${matchPosition}-max(1,CAST((400-length(term.q)-2)/2 AS INTEGER)))`;
@@ -1762,13 +1808,13 @@ export class DashDB {
 
     const rows = this.sqlite.query(`WITH term(q) AS (VALUES(?)),
     project_labels AS MATERIALIZED (SELECT key,value AS project FROM json_each(?)), search_rows AS (
-      SELECT s.key,s.host,s.harness,s.session_id,s.cwd,s.title,s.display_name,s.display_name_override,
+      SELECT s.key,'s'||f.ref AS ref,s.host,s.harness,s.session_id,s.cwd,s.title,s.display_name,s.display_name_override,
         s.status,s.interactive,s.last_activity,r.id AS response_id,
         COALESCE(r.ts,s.last_activity) AS result_ts,COALESCE(r.id,0) AS response_sort_id,
         ${responseMatch} AS response_match,(${identityMatch}) AS identity_match,
         ${responseExcerptSql} AS response_excerpt,
         p.project,COALESCE(s.account_alias_override,s.account_alias) AS account_alias
-      FROM sessions s JOIN project_labels p ON p.key=s.key CROSS JOIN term LEFT JOIN responses r ON r.session_key=s.key
+      FROM sessions s JOIN session_refs f ON f.session_key=s.key JOIN project_labels p ON p.key=s.key CROSS JOIN term LEFT JOIN responses r ON r.session_key=s.key
     )
     SELECT * FROM search_rows WHERE ${predicates.join(" AND ")}
     ORDER BY result_ts DESC,response_sort_id DESC,key ASC LIMIT ?`)
@@ -1789,7 +1835,7 @@ export class DashDB {
         excerpt = prefix + responseExcerpt(String(row[field]), options.q, 400 - prefix.length);
       }
       return {
-        key: String(row.key), responseId, ts: n(row.result_ts), displayName,
+        key: String(row.key), ref: String(row.ref), responseId, ts: n(row.result_ts), displayName,
         host: String(row.host), harness: row.harness as Harness, accountAlias, project, excerpt,
         match: responseMatched ? "response" as const : "identity" as const,
       };

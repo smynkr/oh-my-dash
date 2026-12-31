@@ -1555,8 +1555,9 @@ export function createTelegram(opts: TelegramOptions) {
   const norm = (text: string) => text.toLowerCase().replace(/[\s_-]+/g, "-");
   const matchSessions = (name: string, sessions: SessionDTO[]): SessionDTO[] => {
     const wanted = norm(name);
-    for (const test of [(n: string) => n === wanted, (n: string) => n.startsWith(wanted), (n: string) => n.includes(wanted)]) {
-      const found = sessions.filter(dto => test(norm(dto.displayName)));
+    // A short reference (s1042) is exact, like a full name; if one session's name is another's reference, both are found.
+    for (const test of [(n: string, ref: string) => n === wanted || ref === wanted, (n: string) => n.startsWith(wanted), (n: string) => n.includes(wanted)]) {
+      const found = sessions.filter(dto => test(norm(dto.displayName), dto.ref));
       if (found.length) return found;
     }
     return [];

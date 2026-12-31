@@ -11,7 +11,7 @@ import { scanBackfill, parseClaudeTranscript, findClaudeTranscript, parseAgyTran
 import { parseClaudeAgents, parseAgyAgents, pollClaudeAgents, pollOmpPresence, pollAgySessions, type LivenessRecord } from "./liveness.ts";
 import { resolveProject, ruleErrors, type ProjectRule } from "./projects.ts";
 import { sessionCapabilities, type SessionWithCapabilities } from "./capabilities.ts";
-import { applyConsolePreferencesAction, getConsolePreferences, type ConsolePreferences, type ConsolePreferencesActionResult } from "./console-preferences.ts";
+import { applyConsolePreferencesAction, getConsolePreferences, type ConsolePreferences, type ConsolePreferencesActionResult, pinnedKeys } from "./console-preferences.ts";
 import { AUTOPILOT_DELAY_CHOICES, AutopilotStore, AutopilotStoreError, goalIdFromActor, type AutopilotDecisionStatus,
   type CreateAutopilotGoalInput, type UpdateAutopilotGoalInput } from "./autopilot-store.ts";
 import { fenceMatch, type FenceMatch } from "./autopilot-fence.ts";
@@ -155,8 +155,8 @@ export function createDashServer(options: ServerOptions = {}) {
   const judgeEnabled = decisionsEnabled && process.env.DASH_JUDGE === "1";
   const dataDir = options.dataPath && options.dataPath !== ":memory:" ? dirname(resolve(options.dataPath)) : resolve(process.env.DASH_DATA ?? join(root,"data"));
   const dbPath = options.dataPath ?? join(dataDir, "dash.sqlite");
-  const db = new DashDB(dbPath, { topicsEnabled, decisionsEnabled, judgeEnabled });
   const now = options.now ?? Date.now;
+  const db = new DashDB(dbPath, { topicsEnabled, decisionsEnabled, judgeEnabled, now });
   const started = now();
   const autopilotStore = new AutopilotStore(db);
   const autopilotRuntimeEnabled = process.env.DASH_AUTOPILOT === "1" && decisionsEnabled;
@@ -199,7 +199,7 @@ export function createDashServer(options: ServerOptions = {}) {
     const current = now(), previous = autopilotStore.lastBriefAt();
     if (current - previous < 300_000) return { status:429, body:{error:"brief rate limited",retryAfterSec:Math.ceil((300_000-current+previous)/1000)} };
     autopilotStore.setLastBriefAt(current);
-    const sessions = db.listSessions().filter(session => session.interactive && session.status !== "ended").slice(0,100);
+    const sessions = db.currentSessions(false, false, keptKeys()).sessions.filter(session => session.interactive && session.status !== "ended").slice(0,100);
     if (!sessions.length) return { status:200, body:{overall:"No live interactive sessions.",items:[],generatedAt:current} };
     const nonce = crypto.randomUUID();
     const items = sessions.map(session => {
@@ -238,11 +238,21 @@ export function createDashServer(options: ServerOptions = {}) {
   // Remote answers to Claude permission prompts (docs/spec/design-remote-approvals.md); in memory only.
   let approvals: ApprovalStore | undefined;
   let approvalEmitSuppressed = false;
-  const withCapabilities = (dto: SessionDTO): SessionWithCapabilities => ({
+  // Sessions no list leaves out as dormant: the pinned ones, and any with a permission request pending. A request can outlive
+  // the events that led to it (they are lost when storage fails), so it is checked apart from them.
+  const keptKeys = () => [...pinnedKeys(db), ...approvals?.pendingKeys() ?? []];
+  const withCapabilities = (dto: SessionDTO): SessionWithCapabilities => { const pending = approvals?.pendingFor(dto.key); return {
     ...dto,
+    dormant: dto.dormant && !pending?.length,
     capabilities: sessionCapabilities(dto, decisionsEnabled, replies?.deliveryObservation(dto.key), now(), codexEnabled, approvals !== undefined),
-    ...(approvals ? { approvals: approvals.pendingFor(dto.key) } : {}),
-  });
+    ...(pending ? { approvals: pending } : {}),
+  }; };
+  // The short form an agent can read whole: enough to choose a session, with no message text.
+  const briefSession = (dto: SessionDTO) => ({ ref: dto.ref, key: dto.key, displayName: dto.displayName, harness: dto.harness, host: dto.host,
+    project: dto.project, cwd: dto.cwd ?? null, accountAlias: dto.accountAlias ?? null, status: dto.status, needsReason: dto.needsReason ?? null,
+    lastActivity: dto.lastActivity, unreadCount: dto.unreadCount, dormant: dto.dormant });
+  // Read routes take a short reference (s1042) wherever they take a key. A key always contains "|", so neither can be mistaken for the other.
+  const keyOrRef = (value: string) => db.keyForRef(value) ?? value;
   const emitSession = (dto: SessionDTO, force = false) => {
     const session = withCapabilities(dto);
     const { actions, delivery } = session.capabilities;
@@ -1415,7 +1425,7 @@ export function createDashServer(options: ServerOptions = {}) {
     if (capabilitiesRoute) {
       let key: string;
       try { key = decodeURIComponent(capabilitiesRoute[1]!); } catch { return json({ error: "invalid key" }, 400); }
-      const dto = db.getSession(key);
+      const dto = db.getSession(keyOrRef(key));
       if (!dto) return json({ error: "not found" }, 404);
       return json(withCapabilities(dto).capabilities);
     }
@@ -1601,7 +1611,7 @@ export function createDashServer(options: ServerOptions = {}) {
     if (readPositionMatch) {
       let key: string;
       try { key = decodeURIComponent(readPositionMatch[1]); } catch { return json({ error: "invalid key" }, 400); }
-      const position = db.readPosition(key);
+      const position = db.readPosition(keyOrRef(key));
       return position ? json(position) : json({ error: "session not found" }, 404);
     }
     const responsesMatch = request.method === "GET" && path.match(/^\/api\/sessions\/([^/]+)\/responses$/);
@@ -1622,7 +1632,7 @@ export function createDashServer(options: ServerOptions = {}) {
         return json({ error: "bad request" }, 400);
       }
       const cursor = before === undefined || beforeId === undefined ? undefined : { ts: before, id: beforeId };
-      const page = db.sessionResponses(key, limit, cursor);
+      const page = db.sessionResponses(keyOrRef(key), limit, cursor);
       return page ? json(page) : json({ error: "session not found" }, 404);
     }
     const exactResponseMatch = request.method === "GET" && path.match(/^\/api\/sessions\/([^/]+)\/responses\/([^/]+)$/);
@@ -1634,10 +1644,22 @@ export function createDashServer(options: ServerOptions = {}) {
       } catch { return json({ error: "invalid response path" }, 400); }
       const responseId = Number(rawId);
       if (!/^\d+$/.test(rawId) || !Number.isSafeInteger(responseId) || responseId < 1) return json({ error: "invalid response id" }, 400);
-      const response = db.sessionResponse(key, responseId);
+      const response = db.sessionResponse(keyOrRef(key), responseId);
       return response ? json({ response }) : json({ error: "response not found" }, 404);
     }
-    if (request.method === "GET" && path === "/api/sessions") return json({ sessions: db.listSessions(url.searchParams.get("headless") === "1", url.searchParams.get("ended") === "1").map(withCapabilities) });
+    if (request.method === "GET" && path === "/api/sessions") {
+      const on = (name: string) => url.searchParams.get(name) === "1";
+      const { sessions, dormantHidden } = on("dormant") ? { sessions: db.listSessions(on("headless"), on("ended")), dormantHidden: 0 }
+        : db.currentSessions(on("headless"), on("ended"), keptKeys());
+      return json({ sessions: sessions.map(session => { const full = withCapabilities(session); return on("brief") ? briefSession(full) : full; }), dormantHidden });
+    }
+    const sessionMatch = request.method === "GET" && path.match(/^\/api\/sessions\/([^/]+)$/);
+    if (sessionMatch) {
+      let key: string;
+      try { key = decodeURIComponent(sessionMatch[1]!); } catch { return json({ error: "invalid key" }, 400); }
+      const dto = db.getSession(keyOrRef(key));
+      return dto ? json({ session: withCapabilities(dto) }) : json({ error: "session not found" }, 404);
+    }
     if (request.method === "GET" && path === "/api/timeline") {
       const limit = Number(url.searchParams.get("limit") ?? 100);
       const before = url.searchParams.has("before") ? Number(url.searchParams.get("before")) : undefined;
